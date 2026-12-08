@@ -30,3 +30,7 @@
 
 6. **Milestone 3.1 — Stage 3 Commercial Billing & Subscription Plans (Post-Verification)**
    - Commercial plan tiers (`Free`, `Creator`, `Pro`, `Team`, `Enterprise`), per-modality `ui_price`/`api_price` credit multipliers, Stripe Checkout/Portal/Webhook deduplication (`stripe_webhook_events`), PAYG top-ups, and clean `disabled` fallback when `STRIPE_SECRET_KEY` is blank.
+
+## Full architecture & implementation plan
+
+The complete Antigravity plan (reverse-engineering baseline, ADRs, data model, milestones, verification) is in [docs/architecture/implementation_plan.md](../docs/architecture/implementation_plan.md).

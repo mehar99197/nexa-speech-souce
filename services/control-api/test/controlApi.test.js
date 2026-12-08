@@ -19,6 +19,7 @@ const { createApp } = require('../src/app');
 const RenderJobQueue = require('../src/models/RenderJobQueue');
 const UsageLedger = require('../src/models/UsageLedger');
 const { computeWorkerSignature } = require('../src/middleware/workerHmac');
+const { verifyLicense } = require('../src/utils/jwt');
 const secretBox = require('../src/utils/secretBox');
 
 let server;
@@ -354,7 +355,23 @@ test('Consent gate (422 CONSENT_REQUIRED), Idempotency-Key deduplication, partia
   assert.equal(ledger.held, 2500);
   assert.equal(ledger.netConsumed, 2500);
 
-  // 5. Worker checkpoints scenes 0..5 (6 scenes = 1,500 units), then fails at scene 6!
+  // 5. Worker must CLAIM the lease before checkpointing (lease-ownership
+  // enforcement): checkpoints from a worker that never claimed the job are
+  // rejected 403, and the owning worker checkpoints scenes 0..5.
+  const wrongWorkerCp = await workerApi('gpu-node-other', 'POST', `/api/worker/leases/${jobId}/checkpoint`, {
+    scene_idx: 0,
+    r2_key: `renders/${jobId}/scene_0.mp4`,
+  });
+  assert.equal(wrongWorkerCp.status, 403);
+  assert.equal(wrongWorkerCp.data.error.code, 'FORBIDDEN');
+
+  const claim = await workerApi('gpu-node-main', 'POST', '/api/worker/leases/claim', {
+    capabilities: ['avatar_video'],
+    limit: 2,
+  });
+  assert.equal(claim.status, 200);
+  assert.ok(claim.data.data.leases.some((l) => l.job_id === jobId));
+
   for (let sIdx = 0; sIdx < 6; sIdx += 1) {
     const cp = await workerApi('gpu-node-main', 'POST', `/api/worker/leases/${jobId}/checkpoint`, {
       scene_idx: sIdx,
@@ -391,6 +408,15 @@ test('Consent gate (422 CONSENT_REQUIRED), Idempotency-Key deduplication, partia
   assert.equal(resumed.data.data.reheldUnits, 1000);
 
   for (let sIdx = 6; sIdx < 10; sIdx += 1) {
+    // Resume clears worker_id, so the worker must re-claim before checkpointing.
+    if (sIdx === 6) {
+      const reclaim = await workerApi('gpu-node-main', 'POST', '/api/worker/leases/claim', {
+        capabilities: ['avatar_video'],
+        limit: 2,
+      });
+      assert.equal(reclaim.status, 200);
+      assert.ok(reclaim.data.data.leases.some((l) => l.job_id === jobId));
+    }
     await workerApi('gpu-node-main', 'POST', `/api/worker/leases/${jobId}/checkpoint`, {
       scene_idx: sIdx,
       r2_key: `renders/${jobId}/scene_${sIdx}.mp4`,
@@ -507,4 +533,353 @@ test('Polymorphic TTS, nxs_live_* Developer API, MCP JSON-RPC, Scribe PII Redact
   const checkout = await api('POST', '/api/billing/checkout', { token: userToken });
   assert.equal(checkout.status, 503);
   assert.equal(checkout.data.error.code, 'BILLING_DISABLED');
+});
+
+test('Security audit regressions: fail-closed consent gate, per-user idempotency & scene cache, lease ownership, avatar field projection, query-token scope, Stripe webhook HMAC', async () => {
+  const crypto = require('node:crypto');
+
+  const regA = await api('POST', '/api/auth/register', {
+    body: { email: 'sec_a@nexaspeech.test', password: 'StrongPassword!123', name: 'Sec A' },
+  });
+  assert.equal(regA.status, 201);
+  const tokenA = regA.data.data.token;
+  const userA = regA.data.data.user.id;
+
+  const regB = await api('POST', '/api/auth/register', {
+    body: { email: 'sec_b@nexaspeech.test', password: 'StrongPassword!123', name: 'Sec B' },
+  });
+  assert.equal(regB.status, 201);
+  const tokenB = regB.data.data.token;
+  const userB = regB.data.data.user.id;
+
+  const staffLogin = await api('POST', '/api/auth/admin-login', {
+    body: { email: 'admin@nexaspeech.local', password: 'NexaAdmin!2026' },
+  });
+  const staffToken = staffLogin.data.data.token;
+
+  const stockDraft = (avatarId) => ({
+    id: crypto.randomUUID(),
+    title: 'Security regression draft',
+    video_output: { resolution: '1080p', aspect_ratio: '16:9', fps: 30, sign_with_c2pa: true },
+    metadata: [],
+    text_draft: {
+      scenes: [{
+        scene_id: 'scene_1',
+        avatar_engine: 'nexa_avatar_iv_quality',
+        avatar_id: avatarId,
+        background: { type: 'color', value: '#0f172a' },
+        visual_elements: [],
+        hyperframes_layers: [],
+      }],
+      script: { elements: [{ script_id: 'w_1', speaker_voice_id: 'voice_aria_v4', text: 'Hello security.', acting_tags: [] }] },
+      alignments: { scene_1: { alignment_info: { start: { script_id: 'w_1' }, end: { script_id: 'w_1' } } } },
+    },
+  });
+
+  // 1. Unknown avatar_id must FAIL CLOSED (404), never skip the consent gate.
+  const unknownAvatar = await api('POST', '/api/v1/text_draft.generate', {
+    token: tokenA,
+    body: { draft: stockDraft('av_does_not_exist_123') },
+  });
+  assert.equal(unknownAvatar.status, 404);
+  assert.equal(unknownAvatar.data.error.code, 'AVATAR_NOT_FOUND');
+
+  // 2. Consent approve with NO submitted verification must fail (422).
+  const twinRes = await api('POST', '/api/v1/avatars/twins', {
+    token: tokenA,
+    body: { name: 'No Consent Twin', kind: 'digital_twin' },
+  });
+  const twinId = twinRes.data.data.id;
+  const approveNoConsent = await api('POST', `/api/admin/consents/${twinId}/approve`, {
+    token: staffToken,
+    body: { reason: 'No video submitted' },
+  });
+  assert.equal(approveNoConsent.status, 422);
+  assert.equal(approveNoConsent.data.error.code, 'CONSENT_NOT_SUBMITTED');
+
+  // 3. Idempotency keys are per-user: B reusing A's key must NOT get A's job.
+  const sharedKey = `idem_shared_${crypto.randomUUID().slice(0, 8)}`;
+  const genA = await api('POST', '/api/v1/text_draft.generate', {
+    token: tokenA,
+    headers: { 'idempotency-key': sharedKey },
+    body: { draft: stockDraft('av_stock_sophia_4k') },
+  });
+  assert.equal(genA.status, 202);
+  const genB = await api('POST', '/api/v1/text_draft.generate', {
+    token: tokenB,
+    headers: { 'idempotency-key': sharedKey },
+    body: { draft: stockDraft('av_stock_sophia_4k') },
+  });
+  assert.equal(genB.status, 202);
+  assert.notEqual(genB.data.data.job_id, genA.data.data.job_id);
+  assert.equal(genB.data.data.deduplicated, false);
+
+  // 4. Content-addressed scene cache is per-user: B's identical scene must
+  // NOT be pre-completed from A's rendered output.
+  const sceneText = `Cache isolation probe ${crypto.randomUUID()}`;
+  const jobA = await RenderJobQueue.enqueueJob({
+    userId: userA,
+    modality: 'avatar_video',
+    scenes: [{ scene_id: 's1', text: sceneText, voice_id: 'voice_aria_v4', avatar_engine: 'musetalk_oss', units: 20 }],
+  });
+  assert.equal(jobA.scenes[0].status, 'queued');
+  await RenderJobQueue.checkpointScene({
+    jobId: jobA.job.id,
+    sceneIdx: 0,
+    r2Key: `renders/${jobA.job.id}/scene_0.mp4`,
+  });
+  const jobB = await RenderJobQueue.enqueueJob({
+    userId: userB,
+    modality: 'avatar_video',
+    scenes: [{ scene_id: 's1', text: sceneText, voice_id: 'voice_aria_v4', avatar_engine: 'musetalk_oss', units: 20 }],
+  });
+  assert.equal(jobB.scenes[0].status, 'queued', 'B must not inherit A\'s completed scene');
+  assert.equal(jobB.scenes[0].r2_key, null);
+
+  // 5. Avatar list must not leak another user's consent phrase / training key.
+  await db.execute('UPDATE avatar_twins SET is_public = 1 WHERE id = ?', [twinId]);
+  const avatarsAsB = await api('GET', '/api/v1/avatars', { token: tokenB });
+  assert.equal(avatarsAsB.status, 200);
+  const othersTwin = avatarsAsB.data.data.avatars.find((a) => a.id === twinId);
+  assert.ok(othersTwin, 'public twin visible to B');
+  assert.equal(othersTwin.expected_consent_phrase, undefined);
+  assert.equal(othersTwin.training_media_r2_key, undefined);
+  const avatarsAsA = await api('GET', '/api/v1/avatars', { token: tokenA });
+  const ownTwin = avatarsAsA.data.data.avatars.find((a) => a.id === twinId);
+  assert.ok(ownTwin.expected_consent_phrase, 'owner still sees their own consent phrase');
+
+  // 6. Query-string tokens are rejected on normal routes, accepted on SSE.
+  const jobOfA = genA.data.data.job_id;
+  const queryTokenJob = await api('GET', `/api/v1/jobs/${jobOfA}?token=${tokenA}`);
+  assert.equal(queryTokenJob.status, 401);
+  const sseQueryToken = await api('GET', `/api/v1/jobs/${jobOfA}/events?once=1&token=${tokenA}`);
+  assert.equal(sseQueryToken.status, 200);
+
+  // 7. Stripe webhook: unsigned/forged events rejected once Stripe is configured.
+  const prevSecret = config.STRIPE_SECRET_KEY;
+  const prevWebhookSecret = config.STRIPE_WEBHOOK_SECRET;
+  config.STRIPE_SECRET_KEY = 'sk_test_security_audit';
+  config.STRIPE_WEBHOOK_SECRET = 'whsec_test_security_audit';
+  try {
+    const forged = await api('POST', '/api/webhooks/stripe', {
+      body: { id: 'evt_forged_123', type: 'checkout.session.completed' },
+    });
+    assert.equal(forged.status, 400);
+    assert.equal(forged.data.error.code, 'INVALID_WEBHOOK_SIGNATURE');
+
+    const rawEvent = JSON.stringify({ id: 'evt_real_456', type: 'checkout.session.completed' });
+    const ts = Math.floor(Date.now() / 1000);
+    const sig = crypto.createHmac('sha256', 'whsec_test_security_audit').update(`${ts}.${rawEvent}`, 'utf8').digest('hex');
+    const signedResp = await fetch(`${baseUrl}/api/webhooks/stripe`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'stripe-signature': `t=${ts},v1=${sig}` },
+      body: rawEvent,
+    });
+    assert.equal(signedResp.status, 200);
+    const signedData = await signedResp.json();
+    assert.equal(signedData.data.received, true);
+    // Replayed (deduplicated) event with a fresh timestamp still dedupes by id.
+    const ts2 = Math.floor(Date.now() / 1000);
+    const sig2 = crypto.createHmac('sha256', 'whsec_test_security_audit').update(`${ts2}.${rawEvent}`, 'utf8').digest('hex');
+    const replayResp = await fetch(`${baseUrl}/api/webhooks/stripe`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'stripe-signature': `t=${ts2},v1=${sig2}` },
+      body: rawEvent,
+    });
+    assert.equal(replayResp.status, 200);
+    assert.equal((await replayResp.json()).data.deduplicated, true);
+  } finally {
+    config.STRIPE_SECRET_KEY = prevSecret;
+    config.STRIPE_WEBHOOK_SECRET = prevWebhookSecret;
+  }
+
+  // 8. Usage ledger list limit is clamped.
+  const entries = await UsageLedger.listEntries({ limit: 100000 });
+  assert.ok(entries.length <= 500);
+});
+
+test('Backend contract gaps: 15m access TTL, /license/token, /device/handoff, video_agent edit_scene, worker /complete, admin /cancel, GET quotas, /api/webhooks/stripe', async () => {
+  const reg = await api('POST', '/api/auth/register', {
+    body: { email: 'backend_gaps@nexaspeech.test', password: 'StrongPassword!123', name: 'Backend Gaps' },
+  });
+  assert.equal(reg.status, 201);
+  const userToken = reg.data.data.token;
+  const userId = reg.data.data.user.id;
+
+  // 1. Customer access JWT TTL is 15 minutes (CONTRACT.md §2)
+  const payloadB64 = userToken.split('.')[1];
+  const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
+  assert.equal(payload.typ, 'access');
+  assert.equal(payload.exp - payload.iat, 900);
+
+  // 2. POST /api/license/token mints a verifiable 15m Ed25519 license JWT
+  const lic = await api('POST', '/api/license/token', {
+    token: userToken,
+    body: { deviceFingerprint: 'test_desktop_fp_01' },
+  });
+  assert.equal(lic.status, 200);
+  assert.equal(lic.data.data.ttlSeconds, 900);
+  const licClaims = verifyLicense(lic.data.data.licenseJwt);
+  assert.equal(licClaims.iss, 'nexaspeech-control');
+  assert.equal(licClaims.product, 'nexaspeech');
+  assert.equal(licClaims.typ, 'license');
+  assert.equal(licClaims.exp - licClaims.iat, 900);
+
+  // 3. GET /api/device/handoff is read-only: status only, NEVER secrets
+  const codeReq = await api('POST', '/api/device/code', {
+    body: { deviceFingerprint: 'handoff_test_fp_02', deviceName: 'Handoff Test Desktop' },
+  });
+  assert.equal(codeReq.status, 201);
+  const { deviceCode, userCode } = codeReq.data.data;
+
+  const pendingHandoff = await api('GET', `/api/device/handoff?user_code=${encodeURIComponent(userCode)}`);
+  assert.equal(pendingHandoff.status, 200);
+  assert.equal(pendingHandoff.data.data.status, 'pending');
+  assert.ok(!JSON.stringify(pendingHandoff.data).includes('ndt_'), 'Handoff must never leak device tokens');
+
+  const approve = await api('POST', '/api/device/approve', { token: userToken, body: { userCode } });
+  assert.equal(approve.status, 200);
+  const approvedHandoff = await api('GET', `/api/device/handoff?user_code=${encodeURIComponent(userCode)}`);
+  assert.equal(approvedHandoff.data.data.status, 'approved');
+  assert.ok(approvedHandoff.data.data.handoff_uri.startsWith('nexaspeech://app-handoff/callback'));
+  assert.ok(!JSON.stringify(approvedHandoff.data).includes('licenseJwt'), 'Handoff must never leak license JWTs');
+
+  const unknownHandoff = await api('GET', '/api/device/handoff?user_code=ZZZZ-9999');
+  assert.equal(unknownHandoff.status, 404);
+
+  // 4. Video Agent plan persists + per-scene edit
+  const plan = await api('POST', '/api/v1/video_agent/plan', {
+    token: userToken,
+    body: { prompt: 'Launch keynote for the sovereign voice platform' },
+  });
+  assert.equal(plan.status, 201);
+  const planId = plan.data.data.agent_plan_id;
+
+  const edited = await api('POST', `/api/v1/video_agent/${planId}/edit_scene`, {
+    token: userToken,
+    body: { scene_id: 'va_scene_1', patch: { hook: 'Rewritten Opening Hook', narration: '[calm] Revised narration.' } },
+  });
+  assert.equal(edited.status, 200);
+  assert.equal(edited.data.data.scenes[0].hook, 'Rewritten Opening Hook');
+  assert.equal(edited.data.data.scenes[0].narration, '[calm] Revised narration.');
+  assert.equal(edited.data.data.scenes[1].hook, 'Deep Dive & Callout');
+
+  const missingScene = await api('POST', `/api/v1/video_agent/${planId}/edit_scene`, {
+    token: userToken,
+    body: { scene_id: 'va_scene_99', patch: { hook: 'Nope' } },
+  });
+  assert.equal(missingScene.status, 404);
+  assert.equal(missingScene.data.error.code, 'SCENE_NOT_FOUND');
+
+  // 5. Worker /complete: 409 while scenes remain, 200 when done, idempotent repeat
+  const { job: twoSceneJob } = await RenderJobQueue.enqueueJob({
+    userId,
+    modality: 'avatar_video',
+    scenes: [
+      { scene_id: 's1', text: 'Complete-flow scene one', units: 100 },
+      { scene_id: 's2', text: 'Complete-flow scene two', units: 100 },
+    ],
+  });
+  // Claim with a wide limit: leases are FIFO (priority, id), and earlier tests
+  // in this merged suite leave older jobs queued, so limit:1 would return
+  // one of those instead of this job. Claiming up to 10 leases this worker
+  // and finding ours is the correct use of the endpoint.
+  const claim = await workerApi('gpu-worker-complete', 'POST', '/api/worker/leases/claim', {
+    capabilities: ['avatar_video'],
+    limit: 10,
+  });
+  assert.equal(claim.status, 200);
+  assert.ok(claim.data.data.leases.some((l) => l.job_id === twoSceneJob.id));
+
+  const cp1 = await workerApi('gpu-worker-complete', 'POST', `/api/worker/leases/${twoSceneJob.id}/checkpoint`, {
+    scene_idx: 0,
+    r2_key: `renders/${twoSceneJob.id}/scene_0.mp4`,
+  });
+  assert.equal(cp1.status, 200);
+
+  const early = await workerApi('gpu-worker-complete', 'POST', `/api/worker/leases/${twoSceneJob.id}/complete`, {
+    output_r2_key: `renders/${twoSceneJob.id}/final.mp4`,
+  });
+  assert.equal(early.status, 409);
+  assert.equal(early.data.error.code, 'JOB_NOT_COMPLETE');
+
+  await workerApi('gpu-worker-complete', 'POST', `/api/worker/leases/${twoSceneJob.id}/checkpoint`, {
+    scene_idx: 1,
+    r2_key: `renders/${twoSceneJob.id}/scene_1.mp4`,
+  });
+  const done = await workerApi('gpu-worker-complete', 'POST', `/api/worker/leases/${twoSceneJob.id}/complete`, {
+    output_r2_key: `renders/${twoSceneJob.id}/final.mp4`,
+  });
+  assert.equal(done.status, 200);
+  assert.equal(done.data.data.completed, true);
+  assert.equal(done.data.data.job.status, 'completed');
+  assert.equal(done.data.data.job.output_r2_key, `renders/${twoSceneJob.id}/final.mp4`);
+
+  const again = await workerApi('gpu-worker-complete', 'POST', `/api/worker/leases/${twoSceneJob.id}/complete`, {});
+  assert.equal(again.status, 200);
+  assert.equal(again.data.data.alreadyCompleted, true);
+
+  // 6. Admin /cancel refunds unrendered holds; completed jobs refuse with 409
+  const staffLogin = await api('POST', '/api/auth/admin-login', {
+    body: { email: 'admin@nexaspeech.local', password: 'NexaAdmin!2026' },
+  });
+  const staffToken = staffLogin.data.data.token;
+
+  const { job: cancelJob } = await RenderJobQueue.enqueueJob({
+    userId,
+    modality: 'avatar_video',
+    scenes: [
+      { scene_id: 's1', text: 'Cancel-flow scene one', units: 100 },
+      { scene_id: 's2', text: 'Cancel-flow scene two', units: 100 },
+      { scene_id: 's3', text: 'Cancel-flow scene three', units: 100 },
+    ],
+  });
+  const cancelled = await api('POST', `/api/admin/jobs/${cancelJob.id}/cancel`, {
+    token: staffToken,
+    body: { reason: 'Duplicate job filed by mistake' },
+  });
+  assert.equal(cancelled.status, 200);
+  assert.equal(cancelled.data.data.jobStatus, 'cancelled');
+  assert.equal(cancelled.data.data.refundedUnits, 300);
+
+  const cancelledAgain = await api('POST', `/api/admin/jobs/${cancelJob.id}/cancel`, {
+    token: staffToken,
+    body: {},
+  });
+  assert.equal(cancelledAgain.status, 200);
+  assert.equal(cancelledAgain.data.data.alreadyCancelled, true);
+
+  const cancelDone = await api('POST', `/api/admin/jobs/${twoSceneJob.id}/cancel`, {
+    token: staffToken,
+    body: {},
+  });
+  assert.equal(cancelDone.status, 409);
+  assert.equal(cancelDone.data.error.code, 'JOB_ALREADY_COMPLETED');
+
+  // 7. GET /api/root/ai-usage/quotas (CONTRACT.md §3: GET/POST)
+  const rootLogin = await api('POST', '/api/auth/admin-login', {
+    body: { email: 'root@nexaspeech.local', password: 'NexaRoot!2026' },
+  });
+  const rootToken = rootLogin.data.data.token;
+
+  const quotasGet = await api('GET', `/api/root/ai-usage/quotas?userId=${userId}`, { token: rootToken });
+  assert.equal(quotasGet.status, 200);
+  assert.equal(quotasGet.data.data.summary.userId, userId);
+  assert.ok(quotasGet.data.data.summary.hardLimit > 0);
+
+  const quotasNoUser = await api('GET', '/api/root/ai-usage/quotas', { token: rootToken });
+  assert.equal(quotasNoUser.status, 400);
+
+  // 8. Stripe webhook lives at canonical /api/webhooks/stripe (disabled mode: 503);
+  //    the old /api/billing/webhooks/stripe path is gone.
+  const hook = await api('POST', '/api/webhooks/stripe', {
+    body: { id: 'evt_test_disabled_1', type: 'checkout.session.completed' },
+  });
+  assert.equal(hook.status, 503);
+  assert.equal(hook.data.error.code, 'BILLING_DISABLED');
+
+  const oldHook = await api('POST', '/api/billing/webhooks/stripe', {
+    body: { id: 'evt_test_disabled_1', type: 'checkout.session.completed' },
+  });
+  assert.equal(oldHook.status, 404);
 });

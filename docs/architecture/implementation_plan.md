@@ -223,7 +223,7 @@ erDiagram
 ```
 
 Key table contracts in `services/control-api/src/migrations/`:
-- `users`, `sessions`, `admins`, `audit_logs`, `ip_allowlists`, `releases`, `ads`, `skills`: Adapted directly from [ndm-website/backend](file:///home/muslimhackers/Desktop/Work/nexadownloadmanager-skills/ndm-website/backend) with strict User vs `/admin` vs `/root` JWT realm isolation.
+- `users`, `device_codes`, `device_tokens`, `api_keys`, `audit_logs`, `admin_ip_rules`, `releases`, `ads`, `skills`: Adapted directly from [ndm-website/backend](file:///home/muslimhackers/Desktop/Work/nexadownloadmanager-skills/ndm-website/backend) with strict User vs `/admin` vs `/root` JWT realm isolation. There are deliberately **no** separate `sessions` or `admins` tables in migration `001_initial_mariadb118.sql` — staff/root are `users.role` (`'admin'` / `'root'`), and sessions are stateless JWTs (customer `access` + refresh cookie; staff `admin` 8h; creator `root` 4h). Full table inventory, including `ai_providers`, `projects_v4`, `voices`, `avatar_twins`, `consent_verifications`, `render_jobs`, `render_job_scenes`, `ai_usage_ledger`, `ai_usage_quotas`, `agent_workflows`, and `stripe_webhook_events`, is documented in [docs/architecture/data-model.md](data-model.md).
 - `devices` & `device_auth_codes`: RFC 8628 `/activate` pairing (`ABCD-1234` user code -> `ndt_*` opaque device token -> 15-minute Ed25519-signed license/entitlement JWT verified offline by Tauri Rust `ed25519-dalek`).
 - `ai_providers`: `id`, `name`, `modality` (`ENUM('tts','voice_clone','stt','avatar_video','video_translate','music_sfx','image_broll','llm','live_avatar')`), `driver` (`heygen_v3`, `elevenlabs_v1`, `fal`, `replicate`, `runpod`, `openai_compat`, `cli_bridge`, `edge_tts`, `oss_gpu_worker`), `base_url`, `api_key_enc` (AES-256-GCM), `api_key_last4`, `models_json` (with per-model `param_schema`, `max_chars`, `supports_inline_tags`, `supports_request_stitching`), `priority`, `circuit_state`, `enabled`.
 - `projects_v4`: `id` (UUID), `user_id`, `kind` (`studio_v4`, `video_translate_v4`, `audiobook_studio`, `node_flow`), `title`, `resolution` (`720p`, `1080p`, `2k`, `4k`), `aspect_ratio` (`16:9`, `9:16`, `1:1`), `draft_json` (`LONGTEXT` holding `text_draft` v4 structure, word alignments, Hyperframes tracks, Brand Kit refs), `lock_holder_id`, `lock_heartbeat_at`, `version_num`.
@@ -281,7 +281,7 @@ Establishes the single source of truth (`CONTRACT.md` + `packages/shared-contrac
 - Documents Hostinger constraints (`UV_THREADPOOL_SIZE=2`, MariaDB 11.8 `utf8mb4_unicode_ci`, `READ COMMITTED`, `pool <= 8`), dual-realm JWTs, Ed25519 public-key pinning, Twilio exclusion, and Stage 3 billing deferral.
 
 #### [NEW] [packages/shared-contract/src/voiceSettings.ts](file:///home/muslimhackers/Desktop/Work/nexaspeechsouce/packages/shared-contract/src/voiceSettings.ts)
-- Encodes polymorphic model-specific `VoiceSettings` (`strict()` / `additionalProperties: false`), prosody request stitching, inline acting tags, and DSP `audio_effects`:
+- Encodes polymorphic model-specific `VoiceSettings` (`strict()` / `additionalProperties: false`), prosody request stitching, inline acting tags, and DSP `audio_effects`. Four families exist in `packages/shared-contract/src/voiceSettings.ts`: `v2`, `flash_v2_5`, `v4`, plus `oss_zeroshot` (`temperature` / `top_p` / `repetition_penalty` / `speed` for Fish-Speech / CosyVoice / F5-TTS); `validatePolymorphicVoiceSettings(modelId, settings)` resolves the family from `model_id` and rejects unsupported keys:
 
 ```typescript
 import { z } from 'zod';

@@ -1,6 +1,7 @@
 'use strict';
 
 const db = require('../config/db');
+const { MODALITIES, PROVIDER_DRIVERS } = require('@nexaspeech/shared-contract');
 const { encryptSecret, decryptSecret } = require('../utils/secretBox');
 
 const CACHE_MS = 10_000; // 10s hot-swap TTL per architecture contract
@@ -119,6 +120,22 @@ const AiProvider = {
   async update(id, patch) {
     const existing = await db.queryOne('SELECT * FROM ai_providers WHERE id = ?', [Number(id)]);
     if (!existing) return null;
+
+    // SECURITY: validate enum fields on update exactly as on create — an
+    // unvalidated modality/driver could otherwise be stored and later
+    // dispatched to an unintended adapter path.
+    if (patch.modality !== undefined && !MODALITIES.includes(patch.modality)) {
+      const err = new Error(`Invalid modality: ${patch.modality}`);
+      err.code = 'VALIDATION_ERROR';
+      err.status = 400;
+      throw err;
+    }
+    if (patch.driver !== undefined && !PROVIDER_DRIVERS.includes(patch.driver)) {
+      const err = new Error(`Invalid driver: ${patch.driver}`);
+      err.code = 'VALIDATION_ERROR';
+      err.status = 400;
+      throw err;
+    }
 
     const sets = ['updated_at = ?'];
     const params = [new Date().toISOString()];

@@ -10,6 +10,14 @@ import {
   computeVoiceClipCacheKey,
   AgentWorkflowRequestSchema,
   canonicalSceneCheckpointInput,
+  RenderJobSchema,
+  RenderJobSceneSchema,
+  RenderJobCreateRequestSchema,
+  RenderJobLeaseSchema,
+  UsageLedgerEntrySchema,
+  LicenseClaimsSchema,
+  LicenseTokenClaimsSchema,
+  LICENSE_TOKEN_TTL_SECONDS,
 } from '../dist/index.js';
 
 const validDraft = {
@@ -214,4 +222,143 @@ test('canonicalSceneCheckpointInput produces key-order-independent deterministic
   const hashA = crypto.createHash('sha256').update(a).digest('hex');
   const hashB = crypto.createHash('sha256').update(b).digest('hex');
   assert.equal(hashA, hashB);
+});
+
+const validJobRow = {
+  id: 'job_0123456789abcdef0123',
+  user_id: 42,
+  project_id: '550e8400-e29b-41d4-a716-446655440000',
+  modality: 'avatar_video',
+  status: 'running',
+  idempotency_key: 'idem-key-1',
+  provider_id: null,
+  worker_id: 'worker-gpu-1',
+  priority: 10,
+  lease_expires_at: '2026-12-09T01:00:00.000Z',
+  progress_pct: 40,
+  total_scenes: 5,
+  completed_scenes: 2,
+  payload_json: '{"resolution":"1080p"}',
+  output_r2_key: null,
+  c2pa_manifest_json: null,
+  error_message: null,
+  created_at: '2026-12-09T00:58:00.000Z',
+  updated_at: '2026-12-09T00:59:00.000Z',
+};
+
+test('RenderJobSchema accepts a render_jobs row and rejects unknown status/modality', () => {
+  const parsed = RenderJobSchema.parse(validJobRow);
+  assert.equal(parsed.status, 'running');
+  assert.equal(parsed.progress_pct, 40);
+  assert.throws(() => RenderJobSchema.parse({ ...validJobRow, status: 'rendering' }));
+  assert.throws(() => RenderJobSchema.parse({ ...validJobRow, modality: 'teleport' }));
+  assert.throws(() => RenderJobSchema.parse({ ...validJobRow, progress_pct: 101 }));
+});
+
+test('RenderJobSceneSchema validates checkpoint rows (queued/completed/failed/refunded)', () => {
+  const scene = RenderJobSceneSchema.parse({
+    job_id: validJobRow.id,
+    scene_idx: 0,
+    scene_id: 'scene_1',
+    content_hash: 'a'.repeat(64),
+    units: 100,
+    status: 'completed',
+    r2_key: 'renders/job_0123/scene_0.mp4',
+  });
+  assert.equal(scene.status, 'completed');
+  assert.throws(() => RenderJobSceneSchema.parse({
+    job_id: validJobRow.id, scene_idx: 0, scene_id: 'scene_1',
+    content_hash: 'tooshort', status: 'queued',
+  }));
+  assert.throws(() => RenderJobSceneSchema.parse({
+    job_id: validJobRow.id, scene_idx: 0, scene_id: 'scene_1',
+    content_hash: 'a'.repeat(64), status: 'rendering',
+  }));
+});
+
+test('RenderJobCreateRequestSchema enforces idempotency key and scene bounds', () => {
+  const req = RenderJobCreateRequestSchema.parse({
+    modality: 'avatar_video',
+    idempotency_key: 'idem-key-1',
+    scenes: [{ scene_id: 'scene_1', text: 'Hello', units: 100 }],
+  });
+  assert.equal(req.priority, 10);
+  assert.throws(() => RenderJobCreateRequestSchema.parse({ scenes: [] }));
+  assert.throws(() => RenderJobCreateRequestSchema.parse({
+    scenes: [{ scene_id: 'scene_1', text: 'x' }],
+    idempotency_key: 'k'.repeat(161),
+  }));
+});
+
+test('RenderJobLeaseSchema matches the worker claim response shape', () => {
+  const lease = RenderJobLeaseSchema.parse({
+    job_id: validJobRow.id,
+    modality: 'avatar_video',
+    resolution: '1080p',
+    lease_expires_at: '2026-12-09T01:00:00.000Z',
+    scenes: [{
+      scene_idx: 0,
+      scene_id: 'scene_1',
+      content_hash: 'b'.repeat(64),
+      status: 'queued',
+      text: 'Hello',
+      voice_id: 'voice_aria_v4',
+      avatar_engine: 'musetalk_oss',
+      r2_key: 'renders/job_0123/scene_0.mp4',
+      presigned_put_url: 'https://r2.nexaspeech.example/upload/renders/job_0123/scene_0.mp4',
+    }],
+  });
+  assert.equal(lease.scenes[0].avatar_engine, 'musetalk_oss');
+  assert.throws(() => RenderJobLeaseSchema.parse({
+    job_id: validJobRow.id, modality: 'avatar_video',
+    lease_expires_at: '2026-12-09T01:00:00.000Z', scenes: [],
+  }));
+});
+
+test('UsageLedgerEntrySchema covers hold/settle/refund/admin_grant/admin_adjust', () => {
+  for (const entry_type of ['hold', 'settle', 'refund', 'admin_grant', 'admin_adjust']) {
+    const entry = UsageLedgerEntrySchema.parse({
+      user_id: 42,
+      entry_type,
+      modality: 'tts',
+      units: entry_type === 'refund' ? -100 : 100,
+      job_id: validJobRow.id,
+      scene_idx: 0,
+      created_at: '2026-12-09T00:58:00.000Z',
+    });
+    assert.equal(entry.entry_type, entry_type);
+  }
+  assert.throws(() => UsageLedgerEntrySchema.parse({
+    user_id: 42, entry_type: 'charge', modality: 'tts', units: 100,
+    created_at: '2026-12-09T00:58:00.000Z',
+  }));
+});
+
+test('LicenseClaimsSchema is the canonical name for license tokens (15m Ed25519 TTL)', () => {
+  assert.equal(LicenseClaimsSchema, LicenseTokenClaimsSchema);
+  assert.equal(LICENSE_TOKEN_TTL_SECONDS, 900);
+  const now = Math.floor(Date.now() / 1000);
+  const claims = LicenseClaimsSchema.parse({
+    iss: 'nexaspeech-control',
+    typ: 'license',
+    product: 'nexaspeech',
+    sub: 'user_42',
+    acct: 42,
+    device: 'desktop_studio_fp',
+    plan: 'pro',
+    features: {
+      maxResolution: '4k',
+      customDigitalTwins: true,
+      pvcCloning: true,
+      c2paSigning: true,
+      removeWatermark: true,
+      monthlyCredits: 500_000,
+      seats: 3,
+    },
+    iat: now,
+    exp: now + LICENSE_TOKEN_TTL_SECONDS,
+  });
+  assert.equal(claims.exp - claims.iat, 900);
+  assert.throws(() => LicenseClaimsSchema.parse({ ...claims, iss: 'other-issuer' }));
+  assert.throws(() => LicenseClaimsSchema.parse({ ...claims, plan: 'unlimited' }));
 });

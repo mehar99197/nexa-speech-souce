@@ -10,6 +10,7 @@ import {
   HyperframesPlayer,
 } from '@nexaspeech/hyperframes-engine';
 import { studioApi, getStoredToken } from '../../lib/api';
+import { EmptyState, ProgressBar } from '../../components/StateViews';
 
 export interface AvatarItem {
   id: string;
@@ -269,38 +270,38 @@ export function StudioV4Editor({ avatars }: { avatars: AvatarItem[] }) {
   return (
     <section aria-label="Studio v4 Timeline Editor" className="grid grid-cols-1 lg:grid-cols-12 gap-5">
       {/* Left Column: Script & Scene Word-Alignment */}
-      <div className="lg:col-span-5 rounded-xl border border-slate-700/60 bg-slate-900/70 p-4 space-y-4">
+      <div className="lg:col-span-5 rounded-xl border border-[var(--nx-border-strong)] bg-[var(--nx-panel)] p-4 space-y-4">
         <div className="flex items-center justify-between gap-2">
           <input
             aria-label="Project Title"
             value={title}
             onChange={(e) => setTitle(e.target.value)}
-            className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-sm font-semibold text-white"
+            className="w-full rounded-lg border border-[var(--nx-border-strong)] bg-[var(--nx-bg-deep)] px-3 py-1.5 text-sm font-semibold text-[var(--nx-text)]"
           />
           <button
             type="button"
             data-testid="btn-keepalive-save"
             onClick={handleSaveKeepalive}
-            className="shrink-0 rounded-lg bg-slate-800 hover:bg-slate-700 px-3 py-1.5 text-xs font-semibold text-sky-300 border border-slate-600 cursor-pointer"
+            className="shrink-0 rounded-lg bg-[var(--nx-panel-2)] hover:bg-[var(--nx-hover)] px-3 py-1.5 text-xs font-semibold text-[var(--nx-accent-text)] border border-[var(--nx-border-strong)] cursor-pointer"
           >
             Save Draft
           </button>
         </div>
 
         {saveInfo && (
-          <p data-testid="keepalive-save-status" className="text-xs text-emerald-400">
+          <p data-testid="keepalive-save-status" role="status" className="text-xs text-[var(--nx-success-text)]">
             {saveInfo}
           </p>
         )}
 
         <div className="grid grid-cols-2 gap-2 text-xs">
           <label className="space-y-1">
-            <span className="text-slate-400">Avatar Identity</span>
+            <span className="text-[var(--nx-muted)]">Avatar Identity</span>
             <select
               data-testid="select-studio-avatar"
               value={selectedAvatarId}
               onChange={(e) => setSelectedAvatarId(e.target.value)}
-              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-white"
+              className="w-full rounded-lg border border-[var(--nx-border-strong)] bg-[var(--nx-bg-deep)] px-2.5 py-1.5 text-[var(--nx-text)]"
             >
               <option value="av_stock_sophia_4k">Sophia 4K Studio Anchor (Approved Stock)</option>
               {avatars
@@ -311,13 +312,19 @@ export function StudioV4Editor({ avatars }: { avatars: AvatarItem[] }) {
                   </option>
                 ))}
             </select>
+            {avatars.filter((a) => a.id !== 'av_stock_sophia_4k').length === 0 && (
+              <p className="text-[11px] text-[var(--nx-muted)]">
+                No custom avatars yet — create a Digital Twin (P1 · Digital Twins &amp; Consent tab) to use your
+                own face.
+              </p>
+            )}
           </label>
           <label className="space-y-1">
-            <span className="text-slate-400">Avatar Engine (10 Modes)</span>
+            <span className="text-[var(--nx-muted)]">Avatar Engine (10 Modes)</span>
             <select
               value={avatarEngine}
               onChange={(e) => setAvatarEngine(e.target.value as (typeof AVATAR_ENGINES)[number])}
-              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-white"
+              className="w-full rounded-lg border border-[var(--nx-border-strong)] bg-[var(--nx-bg-deep)] px-2.5 py-1.5 text-[var(--nx-text)]"
             >
               {AVATAR_ENGINES.map((eng) => (
                 <option key={eng} value={eng}>
@@ -330,9 +337,9 @@ export function StudioV4Editor({ avatars }: { avatars: AvatarItem[] }) {
 
         <div className="space-y-3">
           {scenes.map((sc, idx) => (
-            <div key={sc.scene_id} className="rounded-lg border border-slate-800 bg-slate-950/90 p-3 space-y-2">
-              <div className="flex items-center justify-between text-xs text-slate-400">
-                <span className="font-semibold text-sky-400">
+            <div key={sc.scene_id} className="rounded-lg border border-[var(--nx-border)] bg-slate-950/90 p-3 space-y-2">
+              <div className="flex items-center justify-between text-xs text-[var(--nx-muted)]">
+                <span className="font-semibold text-[var(--nx-accent-text)]">
                   Scene #{idx + 1} ({sc.scene_id}) — Word Snap w_{idx + 1}
                 </span>
               </div>
@@ -345,7 +352,7 @@ export function StudioV4Editor({ avatars }: { avatars: AvatarItem[] }) {
                     prev.map((item, i) => (i === idx ? { ...item, text: e.target.value } : item))
                   )
                 }
-                className="w-full rounded border border-slate-800 bg-slate-900 p-2 text-xs text-slate-100"
+                className="w-full rounded border border-[var(--nx-border)] bg-[var(--nx-panel)] p-2 text-xs text-[var(--nx-text)]"
               />
             </div>
           ))}
@@ -361,7 +368,7 @@ export function StudioV4Editor({ avatars }: { avatars: AvatarItem[] }) {
                 },
               ])
             }
-            className="w-full rounded-lg border border-dashed border-slate-700 py-1.5 text-xs text-slate-300 hover:border-sky-500 cursor-pointer"
+            className="w-full rounded-lg border border-dashed border-[var(--nx-border-strong)] py-1.5 text-xs text-[var(--nx-text-2)] hover:border-sky-500 cursor-pointer"
           >
             + Add Word-Snapped Scene
           </button>
@@ -369,14 +376,14 @@ export function StudioV4Editor({ avatars }: { avatars: AvatarItem[] }) {
       </div>
 
       {/* Right Column: 60fps Hyperframes Canvas + 4K Render Controls */}
-      <div className="lg:col-span-7 rounded-xl border border-slate-700/60 bg-slate-900/70 p-4 space-y-4">
+      <div className="nx-sticky-preview lg:col-span-7 rounded-xl border border-[var(--nx-border-strong)] bg-[var(--nx-panel)] p-4 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
           <div className="flex items-center gap-2">
             <select
               aria-label="Export Resolution"
               value={resolution}
               onChange={(e) => setResolution(e.target.value as '720p' | '1080p' | '2k' | '4k')}
-              className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-white font-semibold"
+              className="rounded-lg border border-[var(--nx-border-strong)] bg-[var(--nx-bg-deep)] px-2.5 py-1.5 text-[var(--nx-text)] font-semibold"
             >
               <option value="720p">720p HD</option>
               <option value="1080p">1080p Full HD</option>
@@ -387,7 +394,7 @@ export function StudioV4Editor({ avatars }: { avatars: AvatarItem[] }) {
               aria-label="Aspect Ratio"
               value={aspectRatio}
               onChange={(e) => setAspectRatio(e.target.value as '16:9' | '9:16' | '1:1')}
-              className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-white"
+              className="rounded-lg border border-[var(--nx-border-strong)] bg-[var(--nx-bg-deep)] px-2.5 py-1.5 text-[var(--nx-text)]"
             >
               <option value="16:9">16:9 Landscape</option>
               <option value="9:16">9:16 Vertical Shorts</option>
@@ -399,7 +406,7 @@ export function StudioV4Editor({ avatars }: { avatars: AvatarItem[] }) {
             <button
               type="button"
               onClick={() => setPlayingPreview((p) => !p)}
-              className="rounded-lg bg-slate-800 px-3 py-1.5 font-semibold text-white border border-slate-600 cursor-pointer"
+              className="rounded-lg bg-[var(--nx-panel-2)] px-3 py-1.5 font-semibold text-[var(--nx-text)] border border-[var(--nx-border-strong)] cursor-pointer"
             >
               {playingPreview ? 'Pause 60fps Preview' : 'Play 60fps Hyperframes'}
             </button>
@@ -415,13 +422,13 @@ export function StudioV4Editor({ avatars }: { avatars: AvatarItem[] }) {
         </div>
 
         {/* 60fps Avatar + <nexa-hyperframes> Stage */}
-        <div className="relative aspect-video w-full overflow-hidden rounded-xl border border-slate-700 bg-gradient-to-br from-slate-950 via-slate-900 to-sky-950">
+        <div className="relative aspect-video w-full overflow-hidden rounded-xl border border-[var(--nx-border-strong)] nx-stage">
           <div className="absolute inset-0 flex items-center justify-center opacity-30 pointer-events-none">
             <div className="text-center">
-              <div className="mx-auto h-24 w-24 rounded-full border-2 border-sky-400/60 bg-sky-500/10 flex items-center justify-center text-2xl font-bold text-sky-300">
+              <div className="mx-auto h-24 w-24 rounded-full border-2 border-sky-400/60 bg-sky-500/10 flex items-center justify-center text-2xl font-bold text-[var(--nx-accent-text)]">
                 4K
               </div>
-              <p className="mt-2 text-xs text-slate-300">
+              <p className="mt-2 text-xs text-[var(--nx-text-2)]">
                 {selectedAvatarId} · {avatarEngine}
               </p>
             </div>
@@ -445,7 +452,7 @@ export function StudioV4Editor({ avatars }: { avatars: AvatarItem[] }) {
         {/* Timeline Word Scrubber & Template Selectors */}
         <div className="space-y-2 text-xs">
           <label className="block">
-            <span className="text-slate-400">
+            <span className="text-[var(--nx-muted)]">
               Word-Timestamp Scrubber ({scrubMs} ms · {CAPTION_TEMPLATES.length} Caption Styles &amp;{' '}
               {LOWER_THIRD_TEMPLATES.length} Lower-Thirds)
             </span>
@@ -464,7 +471,7 @@ export function StudioV4Editor({ avatars }: { avatars: AvatarItem[] }) {
               aria-label="Caption Style Template"
               value={captionTemplateId}
               onChange={(e) => setCaptionTemplateId(e.target.value)}
-              className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-white"
+              className="rounded-lg border border-[var(--nx-border-strong)] bg-[var(--nx-bg-deep)] px-2.5 py-1.5 text-[var(--nx-text)]"
             >
               {CAPTION_TEMPLATES.map((t) => (
                 <option key={t.id} value={t.id}>
@@ -476,7 +483,7 @@ export function StudioV4Editor({ avatars }: { avatars: AvatarItem[] }) {
               aria-label="Lower Third Template"
               value={lowerThirdId}
               onChange={(e) => setLowerThirdId(e.target.value)}
-              className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-white"
+              className="rounded-lg border border-[var(--nx-border-strong)] bg-[var(--nx-bg-deep)] px-2.5 py-1.5 text-[var(--nx-text)]"
             >
               {LOWER_THIRD_TEMPLATES.map((t) => (
                 <option key={t.id} value={t.id}>
@@ -490,13 +497,13 @@ export function StudioV4Editor({ avatars }: { avatars: AvatarItem[] }) {
               aria-label="Lower Third Speaker Name"
               value={speakerTitle}
               onChange={(e) => setSpeakerTitle(e.target.value)}
-              className="rounded border border-slate-700 bg-slate-950 px-2 py-1 text-white"
+              className="rounded border border-[var(--nx-border-strong)] bg-[var(--nx-bg-deep)] px-2 py-1 text-[var(--nx-text)]"
             />
             <input
               aria-label="Lower Third Subtitle"
               value={speakerRole}
               onChange={(e) => setSpeakerRole(e.target.value)}
-              className="rounded border border-slate-700 bg-slate-950 px-2 py-1 text-white"
+              className="rounded border border-[var(--nx-border-strong)] bg-[var(--nx-bg-deep)] px-2 py-1 text-[var(--nx-text)]"
             />
           </div>
         </div>
@@ -505,7 +512,7 @@ export function StudioV4Editor({ avatars }: { avatars: AvatarItem[] }) {
           <div
             role="alert"
             data-testid="studio-render-error"
-            className="rounded-lg border border-rose-500/60 bg-rose-950/60 p-3 text-xs text-rose-200"
+            className="rounded-lg border border-[var(--nx-danger-border)] bg-[var(--nx-danger-soft)] p-3 text-xs text-rose-200"
           >
             {renderError}
           </div>
@@ -514,16 +521,17 @@ export function StudioV4Editor({ avatars }: { avatars: AvatarItem[] }) {
         {activeJob && (
           <div
             data-testid="studio-job-banner"
-            className="rounded-lg border border-sky-500/40 bg-slate-950 p-3 text-xs space-y-2"
+            className="rounded-lg border border-[var(--nx-accent-border)] bg-[var(--nx-bg-deep)] p-3 text-xs space-y-2"
           >
             <div className="flex items-center justify-between">
-              <span className="font-semibold text-sky-300">
+              <span className="font-semibold text-[var(--nx-accent-text)]">
                 Job {activeJob.job_id} — {activeJob.status.toUpperCase()} ({activeJob.progress_pct}%)
               </span>
               {activeJob.routedProvider && (
-                <span className="text-slate-400">Routed: {activeJob.routedProvider}</span>
+                <span className="text-[var(--nx-muted)]">Routed: {activeJob.routedProvider}</span>
               )}
             </div>
+            <ProgressBar value={activeJob.progress_pct} label={`Render job ${activeJob.job_id}`} />
             {activeJob.status === 'partial_failed' && (
               <button
                 type="button"

@@ -9,6 +9,7 @@ import {
 import { studioApi } from '../../lib/api';
 import { detectLanguageInstant } from '../device-ai/deviceAiRuntime';
 import { saveClipToVault } from '../privacy-vault/PrivacyVault';
+import { EmptyState } from '../../components/StateViews';
 
 export function ExpressiveTtsAndVoiceLabPanel() {
   const [modelId, setModelId] = useState('nexa_expressive_v4');
@@ -39,6 +40,7 @@ export function ExpressiveTtsAndVoiceLabPanel() {
 
   const [audioDataUrl, setAudioDataUrl] = useState('');
   const [synthMeta, setSynthMeta] = useState('');
+  const [synthFailed, setSynthFailed] = useState(false);
 
   // Voice Cloning & Remixing state
   const [cloneName, setCloneName] = useState('');
@@ -75,6 +77,7 @@ export function ExpressiveTtsAndVoiceLabPanel() {
     });
 
     if (res.ok && res.data) {
+      setSynthFailed(false);
       const url = `data:${res.data.mimeType};base64,${res.data.audioBase64}`;
       setAudioDataUrl(url);
       setSynthMeta(
@@ -91,7 +94,9 @@ export function ExpressiveTtsAndVoiceLabPanel() {
         createdAt: new Date().toISOString(),
       });
     } else {
-      setSynthMeta(res.error?.message || 'Synthesis failed');
+      setSynthFailed(true);
+      setAudioDataUrl('');
+      setSynthMeta(res.error?.message || 'Synthesis failed — no audio was produced and nothing was charged.');
     }
   };
 
@@ -121,22 +126,22 @@ export function ExpressiveTtsAndVoiceLabPanel() {
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 text-xs">
-      <div className="lg:col-span-7 rounded-xl border border-slate-700/60 bg-slate-900/70 p-4 space-y-3">
+      <div className="lg:col-span-7 rounded-xl border border-[var(--nx-border-strong)] bg-[var(--nx-panel)] p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h3 className="text-sm font-bold text-white">Schema-Driven Expressive TTS &amp; Prosody Stitching</h3>
-          <span className="rounded-full bg-sky-950 border border-sky-700 px-2.5 py-0.5 text-[11px] text-sky-300">
+          <h3 className="text-sm font-bold text-[var(--nx-text)]">Schema-Driven Expressive TTS &amp; Prosody Stitching</h3>
+          <span className="rounded-full bg-[var(--nx-accent-soft)] border border-[var(--nx-accent-border)] px-2.5 py-0.5 text-[11px] text-[var(--nx-accent-text)]">
             Lang ID: {detectedLang.label} ({detectedLang.code}) · Chunks: {stitchedPreviewChunks.length}
           </span>
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
           <label className="space-y-1">
-            <span className="text-slate-400">Polymorphic Model Family</span>
+            <span className="text-[var(--nx-muted)]">Polymorphic Model Family</span>
             <select
               data-testid="select-tts-model"
               value={modelId}
               onChange={(e) => handleModelSwitch(e.target.value)}
-              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-white"
+              className="w-full rounded-lg border border-[var(--nx-border-strong)] bg-[var(--nx-bg-deep)] px-2.5 py-1.5 text-[var(--nx-text)]"
             >
               <option value="nexa_expressive_v4">Nexa Expressive v4 (Inline Tags + Prosody Prompt)</option>
               <option value="eleven_multilingual_v2">Multilingual v2 (5-Slider Classic)</option>
@@ -145,11 +150,11 @@ export function ExpressiveTtsAndVoiceLabPanel() {
             </select>
           </label>
           <label className="space-y-1">
-            <span className="text-slate-400">Voice Identity</span>
+            <span className="text-[var(--nx-muted)]">Voice Identity</span>
             <select
               value={voiceId}
               onChange={(e) => setVoiceId(e.target.value)}
-              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-white"
+              className="w-full rounded-lg border border-[var(--nx-border-strong)] bg-[var(--nx-bg-deep)] px-2.5 py-1.5 text-[var(--nx-text)]"
             >
               <option value="voice_aria_v4">Aria — Keynote Expressive</option>
               <option value="voice_marcus_v2">Marcus — Documentary Baritone</option>
@@ -171,20 +176,25 @@ export function ExpressiveTtsAndVoiceLabPanel() {
               key={tag}
               type="button"
               onClick={() => setText((prev) => `${prev} ${tag}`.trim())}
-              className="rounded bg-slate-800 hover:bg-slate-700 px-2 py-0.5 text-[11px] font-mono text-sky-300 border border-slate-700 cursor-pointer"
+              className="rounded bg-[var(--nx-panel-2)] hover:bg-[var(--nx-hover)] px-2 py-0.5 text-[11px] font-mono text-[var(--nx-accent-text)] border border-[var(--nx-border-strong)] cursor-pointer"
             >
               {tag}
             </button>
           ))}
         </div>
 
+        <label className="nx-field-label" htmlFor="input-tts-text">
+          Script — inline acting tags like [excited], [whispers] and [laughs] change delivery ({text.length.toLocaleString()} / 100,000 chars)
+        </label>
         <textarea
+          id="input-tts-text"
           data-testid="input-tts-text"
+          aria-label="TTS script with inline acting tags"
           rows={4}
           maxLength={100000}
           value={text}
           onChange={(e) => setText(e.target.value)}
-          className="w-full rounded-lg border border-slate-700 bg-slate-950 p-3 text-slate-100"
+          className="w-full rounded-lg border border-[var(--nx-border-strong)] bg-[var(--nx-bg-deep)] p-3 text-[var(--nx-text)]"
         />
 
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -193,14 +203,14 @@ export function ExpressiveTtsAndVoiceLabPanel() {
               aria-label="DSP Audio Filter"
               value={filterPreset}
               onChange={(e) => setFilterPreset(e.target.value as typeof filterPreset)}
-              className="rounded border border-slate-700 bg-slate-950 px-2 py-1 text-white"
+              className="rounded border border-[var(--nx-border-strong)] bg-[var(--nx-bg-deep)] px-2 py-1 text-[var(--nx-text)]"
             >
               <option value="none">DSP: Clean Studio</option>
               <option value="podcast_warm">DSP: Podcast Warm</option>
               <option value="radio">DSP: Broadcast Radio</option>
               <option value="telephone">DSP: Telephone</option>
             </select>
-            <label className="flex items-center gap-1.5 text-slate-300">
+            <label className="flex items-center gap-1.5 text-[var(--nx-text-2)]">
               <input type="checkbox" checked={signC2pa} onChange={(e) => setSignC2pa(e.target.checked)} />
               Sign C2PA Provenance
             </label>
@@ -216,7 +226,11 @@ export function ExpressiveTtsAndVoiceLabPanel() {
         </div>
 
         {synthMeta && (
-          <p data-testid="tts-synth-meta" className="text-emerald-400">
+          <p
+            data-testid="tts-synth-meta"
+            role={synthFailed ? 'alert' : 'status'}
+            className={synthFailed ? 'text-[var(--nx-danger-text)]' : 'text-[var(--nx-success-text)]'}
+          >
             {synthMeta}
           </p>
         )}
@@ -228,23 +242,25 @@ export function ExpressiveTtsAndVoiceLabPanel() {
         <div
           data-testid="polymorphic-param-panel"
           data-family={schemaDescriptor.family}
-          className="rounded-xl border border-slate-700/60 bg-slate-900/70 p-4 space-y-3"
+          className="rounded-xl border border-[var(--nx-border-strong)] bg-[var(--nx-panel)] p-4 space-y-3"
         >
-          <h4 className="text-sm font-bold text-white">
+          <h4 className="text-sm font-bold text-[var(--nx-text)]">
             Dynamic Model Controls (`{schemaDescriptor.family}` — {schemaDescriptor.fields.length} valid fields)
           </h4>
           {schemaDescriptor.fields.map((field) => (
             <div key={field.key} data-testid={`param-field-${field.key}`} className="space-y-1">
-              <div className="flex justify-between text-slate-300">
-                <span>{field.label}</span>
-                <span className="font-mono text-sky-400">{String(fieldValues[field.key] ?? field.defaultValue)}</span>
+              <div className="flex justify-between text-[var(--nx-text-2)]">
+                <label htmlFor={`param-${field.key}`}>{field.label}</label>
+                <span className="font-mono text-[var(--nx-accent-text)]">{String(fieldValues[field.key] ?? field.defaultValue)}</span>
               </div>
               {field.type === 'slider' && (
                 <input
+                  id={`param-${field.key}`}
                   type="range"
                   min={field.min}
                   max={field.max}
                   step={field.step}
+                  aria-valuetext={`${field.label}: ${String(fieldValues[field.key] ?? field.defaultValue)}`}
                   value={Number(fieldValues[field.key] ?? field.defaultValue)}
                   onChange={(e) => setFieldValues((prev) => ({ ...prev, [field.key]: Number(e.target.value) }))}
                   className="w-full"
@@ -252,6 +268,7 @@ export function ExpressiveTtsAndVoiceLabPanel() {
               )}
               {field.type === 'boolean' && (
                 <input
+                  id={`param-${field.key}`}
                   type="checkbox"
                   checked={Boolean(fieldValues[field.key] ?? field.defaultValue)}
                   onChange={(e) => setFieldValues((prev) => ({ ...prev, [field.key]: e.target.checked }))}
@@ -259,26 +276,41 @@ export function ExpressiveTtsAndVoiceLabPanel() {
               )}
               {field.type === 'text' && (
                 <input
+                  id={`param-${field.key}`}
                   aria-label={field.label}
                   value={String(fieldValues[field.key] ?? field.defaultValue)}
                   onChange={(e) => setFieldValues((prev) => ({ ...prev, [field.key]: e.target.value }))}
                   placeholder="e.g. Speak with calm authoritative warmth"
-                  className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-white"
+                  className="w-full rounded border border-[var(--nx-border-strong)] bg-[var(--nx-bg-deep)] px-2.5 py-1.5 text-[var(--nx-text)]"
                 />
               )}
             </div>
           ))}
         </div>
 
-        <div className="rounded-xl border border-slate-700/60 bg-slate-900/70 p-4 space-y-3">
-          <h4 className="text-sm font-bold text-white">Voice Lab — Instant Clone &amp; Stateful Remix</h4>
+        <div className="rounded-xl border border-[var(--nx-border-strong)] bg-[var(--nx-panel)] p-4 space-y-3">
+          <h4 className="text-sm font-bold text-[var(--nx-text)]">Voice Lab — Instant Clone &amp; Stateful Remix</h4>
+          {clonedVoices.length === 0 ? (
+            <EmptyState
+              title="No cloned voices yet"
+              body="Clone a voice from a short sample, or remix the current voice with a prompt. Clones appear in the Voice Identity list above."
+            />
+          ) : (
+            <ul className="space-y-1 text-[var(--nx-text-2)]" aria-label="Cloned and remixed voices">
+              {clonedVoices.map((cv) => (
+                <li key={cv.id} className="rounded bg-[var(--nx-panel-2)] px-2 py-1 font-mono">
+                  {cv.label}
+                </li>
+              ))}
+            </ul>
+          )}
           <div className="flex gap-2">
             <input
               data-testid="input-clone-voice-name"
               placeholder="New Cloned Voice Name"
               value={cloneName}
               onChange={(e) => setCloneName(e.target.value)}
-              className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-white"
+              className="w-full rounded border border-[var(--nx-border-strong)] bg-[var(--nx-bg-deep)] px-2.5 py-1.5 text-[var(--nx-text)]"
             />
             <button
               type="button"
@@ -294,7 +326,7 @@ export function ExpressiveTtsAndVoiceLabPanel() {
               data-testid="input-remix-prompt"
               value={remixPrompt}
               onChange={(e) => setRemixPrompt(e.target.value)}
-              className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-white"
+              className="w-full rounded border border-[var(--nx-border-strong)] bg-[var(--nx-bg-deep)] px-2.5 py-1.5 text-[var(--nx-text)]"
             />
             <button
               type="button"
@@ -396,17 +428,22 @@ export function AgentsFlowsScribeAndAudioPanel() {
   return (
     <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 text-xs">
       {/* Directed-Graph Conversational Agents */}
-      <div className="rounded-xl border border-slate-700/60 bg-slate-900/70 p-4 space-y-3">
-        <h3 className="text-sm font-bold text-white">Directed-Graph Conversational Agents (Web / Widget / LiveKit / SIP / WhatsApp)</h3>
+      <div className="rounded-xl border border-[var(--nx-border-strong)] bg-[var(--nx-panel)] p-4 space-y-3">
+        <h3 className="text-sm font-bold text-[var(--nx-text)]">Directed-Graph Conversational Agents (Web / Widget / LiveKit / SIP / WhatsApp)</h3>
+        <label className="nx-field-label" htmlFor="input-agent-name">
+          Conversational agent name
+        </label>
         <input
+          id="input-agent-name"
           data-testid="input-agent-name"
+          aria-label="Conversational agent name"
           value={agentName}
           onChange={(e) => setAgentName(e.target.value)}
-          className="w-full rounded border border-slate-700 bg-slate-950 px-3 py-1.5 text-white"
+          className="w-full rounded border border-[var(--nx-border-strong)] bg-[var(--nx-bg-deep)] px-3 py-1.5 text-[var(--nx-text)]"
         />
         <div className="flex flex-wrap gap-2">
           {AGENT_DEPLOY_CHANNELS.map((ch) => (
-            <label key={ch} className="flex items-center gap-1 rounded bg-slate-800 px-2 py-1 text-slate-200">
+            <label key={ch} className="flex items-center gap-1 rounded bg-[var(--nx-panel-2)] px-2 py-1 text-[var(--nx-text-2)]">
               <input
                 type="checkbox"
                 checked={selectedChannels.includes(ch)}
@@ -424,7 +461,7 @@ export function AgentsFlowsScribeAndAudioPanel() {
           aria-label="SIP Trunk URI"
           value={sipUri}
           onChange={(e) => setSipUri(e.target.value)}
-          className="w-full rounded border border-slate-700 bg-slate-950 px-3 py-1.5 text-white font-mono"
+          className="w-full rounded border border-[var(--nx-border-strong)] bg-[var(--nx-bg-deep)] px-3 py-1.5 text-[var(--nx-text)] font-mono"
         />
         <button
           type="button"
@@ -435,7 +472,7 @@ export function AgentsFlowsScribeAndAudioPanel() {
           Build Node Graph &amp; Run Evaluation Suite
         </button>
         {agentEvalStatus && (
-          <p data-testid="agent-eval-status" className="text-emerald-400">
+          <p data-testid="agent-eval-status" role="status" className="text-[var(--nx-success-text)]">
             {agentEvalStatus}
           </p>
         )}
@@ -443,12 +480,17 @@ export function AgentsFlowsScribeAndAudioPanel() {
 
       {/* Scribe STT + Long-Form Audiobook ACX + Music C2PA */}
       <div className="space-y-4">
-        <div className="rounded-xl border border-slate-700/60 bg-slate-900/70 p-4 space-y-2">
-          <h3 className="text-sm font-bold text-white">Scribe STT — Speaker Diarization &amp; PII/PHI Redaction</h3>
+        <div className="rounded-xl border border-[var(--nx-border-strong)] bg-[var(--nx-panel)] p-4 space-y-2">
+          <h3 className="text-sm font-bold text-[var(--nx-text)]">Scribe STT — Speaker Diarization &amp; PII/PHI Redaction</h3>
+          <label className="nx-field-label" htmlFor="scribe-input">
+            Sample audio text to transcribe (PII is redacted from the result)
+          </label>
           <input
+            id="scribe-input"
+            aria-label="Sample audio text to transcribe"
             value={scribeInput}
             onChange={(e) => setScribeInput(e.target.value)}
-            className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-white"
+            className="w-full rounded border border-[var(--nx-border-strong)] bg-[var(--nx-bg-deep)] px-2.5 py-1.5 text-[var(--nx-text)]"
           />
           <button
             type="button"
@@ -457,11 +499,11 @@ export function AgentsFlowsScribeAndAudioPanel() {
           >
             Transcribe &amp; Redact PII
           </button>
-          {scribeOutput && <p className="font-mono text-amber-300">{scribeOutput}</p>}
+          {scribeOutput && <p role="status" className="font-mono text-[var(--nx-warn-text)]">{scribeOutput}</p>}
         </div>
 
-        <div className="rounded-xl border border-slate-700/60 bg-slate-900/70 p-4 space-y-2">
-          <h3 className="text-sm font-bold text-white">Audiobook ACX Mastering, Music C2PA &amp; Multimodal Flows</h3>
+        <div className="rounded-xl border border-[var(--nx-border-strong)] bg-[var(--nx-panel)] p-4 space-y-2">
+          <h3 className="text-sm font-bold text-[var(--nx-text)]">Audiobook ACX Mastering, Music C2PA &amp; Multimodal Flows</h3>
           <button
             type="button"
             onClick={runAudiobookAndMusic}
@@ -469,8 +511,8 @@ export function AgentsFlowsScribeAndAudioPanel() {
           >
             Auto-Assign Voices, Master ACX &amp; Sign Music C2PA
           </button>
-          {audiobookStatus && <p className="text-sky-300">{audiobookStatus}</p>}
-          {musicC2paHash && <p className="text-emerald-400 font-mono">{musicC2paHash}</p>}
+          {audiobookStatus && <p role="status" className="text-[var(--nx-accent-text)]">{audiobookStatus}</p>}
+          {musicC2paHash && <p role="status" className="text-[var(--nx-success-text)] font-mono">{musicC2paHash}</p>}
         </div>
       </div>
     </div>

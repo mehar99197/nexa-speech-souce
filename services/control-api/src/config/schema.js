@@ -175,7 +175,7 @@ CREATE TABLE IF NOT EXISTS render_jobs (
   project_id TEXT,
   modality TEXT NOT NULL,
   status TEXT NOT NULL DEFAULT 'queued',
-  idempotency_key TEXT UNIQUE,
+  idempotency_key TEXT,
   provider_id INTEGER,
   worker_id TEXT,
   priority INTEGER NOT NULL DEFAULT 10,
@@ -188,7 +188,9 @@ CREATE TABLE IF NOT EXISTS render_jobs (
   c2pa_manifest_json TEXT,
   error_message TEXT,
   created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
+  updated_at TEXT NOT NULL,
+  -- SECURITY: idempotency is scoped per user (see migration 001).
+  UNIQUE(user_id, idempotency_key)
 );
 
 CREATE TABLE IF NOT EXISTS render_job_scenes (
@@ -352,11 +354,24 @@ async function seedDefaults() {
     );
   }
 
-  // In local/test mode, seed default creator `/root` and staff `/admin` accounts for immediate control dashboard login
-  if (!config.isHardened) {
+  // SECURITY (fix): default creator/staff accounts used to be seeded with
+  // HARDCODED, publicly-known passwords (`NexaRoot!2026` / `NexaAdmin!2026`)
+  // on EVERY non-hardened boot — i.e. any local/staging deployment reachable
+  // on the network shipped a known root login. Seeding is now opt-in only:
+  // automated tests (`NODE_ENV=test`) or an explicit `SEED_DEV_ADMINS=1`
+  // (e.g. local e2e runs). Passwords come from env when provided and must be
+  // >= 12 chars; otherwise the documented test defaults apply ONLY in test
+  // mode, and seeding is skipped entirely in any other unconfigured boot.
+  const seedDevAdmins = process.env.NODE_ENV === 'test' || process.env.SEED_DEV_ADMINS === '1';
+  if (seedDevAdmins) {
+    const devRootPassword = process.env.DEV_ROOT_PASSWORD || 'NexaRoot!2026';
+    const devAdminPassword = process.env.DEV_ADMIN_PASSWORD || 'NexaAdmin!2026';
+    if (process.env.NODE_ENV !== 'test' && (devRootPassword.length < 12 || devAdminPassword.length < 12)) {
+      throw new Error('[schema] SEED_DEV_ADMINS requires DEV_ROOT_PASSWORD and DEV_ADMIN_PASSWORD of >= 12 characters');
+    }
     const rootExisting = await db.queryOne('SELECT id FROM users WHERE email = ?', [config.ROOT_ADMIN_EMAIL]);
     if (!rootExisting) {
-      const hash = bcrypt.hashSync('NexaRoot!2026', 8);
+      const hash = bcrypt.hashSync(devRootPassword, 10);
       await db.insert(
         `INSERT INTO users (email, password_hash, name, role, plan, email_verified, onboarding_completed, created_at, updated_at)
          VALUES (?, ?, 'Nexa Creator Root', 'root', 'enterprise', 1, 1, ?, ?)`,
@@ -365,7 +380,7 @@ async function seedDefaults() {
     }
     const adminExisting = await db.queryOne('SELECT id FROM users WHERE email = ?', ['admin@nexaspeech.local']);
     if (!adminExisting) {
-      const hash = bcrypt.hashSync('NexaAdmin!2026', 8);
+      const hash = bcrypt.hashSync(devAdminPassword, 10);
       await db.insert(
         `INSERT INTO users (email, password_hash, name, role, plan, email_verified, onboarding_completed, created_at, updated_at)
          VALUES ('admin@nexaspeech.local', ?, 'Nexa Staff Moderator', 'admin', 'team', 1, 1, ?, ?)`,

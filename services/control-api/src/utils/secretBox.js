@@ -19,6 +19,15 @@ function deriveKey(override) {
   if (direct) {
     return crypto.createHash('sha256').update(String(direct)).digest();
   }
+  // SECURITY: never silently derive the provider-key encryption key from
+  // JWT_ADMIN_SECRET in a hardened deployment — that would let a leaked
+  // admin JWT secret decrypt every stored upstream provider key. env.js
+  // already refuses to boot hardened without SECRET_BOX_KEY; this is the
+  // second line of defence if config is bypassed. In non-hardened local /
+  // test runs the HKDF fallback keeps zero-config development working.
+  if (config.isHardened) {
+    throw new Error('[secretBox] AI_PROVIDER_ENCRYPTION_KEY / SECRET_BOX_KEY is required in hardened deployments');
+  }
   const adminSecret = process.env.JWT_ADMIN_SECRET || config.JWT_ADMIN_SECRET;
   const ikm = Buffer.from(String(adminSecret || ''), 'utf8');
   return Buffer.from(

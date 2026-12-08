@@ -19,6 +19,24 @@ router.post(
 );
 
 router.post(
+  '/leases/:id/complete',
+  asyncHandler(async (req, res) => {
+    const outcome = await RenderJobQueue.completeJob({
+      jobId: req.params.id,
+      outputR2Key: req.body?.output_r2_key || null,
+      c2paManifest: req.body?.c2pa_manifest || null,
+    });
+    if (!outcome) return fail(res, 'NOT_FOUND', 'Job not found', 404);
+    if (outcome.complete === false) {
+      return fail(res, 'JOB_NOT_COMPLETE', 'Job still has unrendered scenes; checkpoint or fail them first', 409, {
+        remaining: outcome.remaining,
+      });
+    }
+    return ok(res, { completed: true, alreadyCompleted: Boolean(outcome.alreadyCompleted), job: outcome.job });
+  })
+);
+
+router.post(
   '/leases/:id/checkpoint',
   asyncHandler(async (req, res) => {
     const outcome = await RenderJobQueue.checkpointScene({
@@ -27,8 +45,12 @@ router.post(
       r2Key: String(req.body?.r2_key || ''),
       contentHash: req.body?.content_hash || null,
       c2paManifest: req.body?.c2pa_manifest || null,
+      workerId: req.workerId,
     });
     if (!outcome) return fail(res, 'NOT_FOUND', 'Job or scene not found', 404);
+    if (outcome === 'NOT_LEASED_TO_WORKER') {
+      return fail(res, 'FORBIDDEN', 'Job is not leased to this worker', 403);
+    }
     return ok(res, { checkpointed: true, ...outcome });
   })
 );
@@ -40,8 +62,12 @@ router.post(
       jobId: req.params.id,
       failedSceneIdx: Number(req.body?.scene_idx || 0),
       errorMessage: String(req.body?.error_message || 'GPU worker reported scene failure'),
+      workerId: req.workerId,
     });
     if (!outcome) return fail(res, 'NOT_FOUND', 'Job not found', 404);
+    if (outcome === 'NOT_LEASED_TO_WORKER') {
+      return fail(res, 'FORBIDDEN', 'Job is not leased to this worker', 403);
+    }
     return ok(res, outcome);
   })
 );

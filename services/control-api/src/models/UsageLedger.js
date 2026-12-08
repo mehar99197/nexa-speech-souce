@@ -103,13 +103,16 @@ const UsageLedger = {
   },
 
   async listEntries({ userId = null, limit = 100 } = {}) {
+    // SECURITY: clamp the caller-controlled LIMIT (previously unbounded —
+    // `?limit=100000000` dumped the whole ledger in one response).
+    const safeLimit = Math.max(1, Math.min(500, Number(limit) || 100));
     if (userId) {
       return db.query(
         'SELECT * FROM ai_usage_ledger WHERE user_id = ? ORDER BY id DESC LIMIT ?',
-        [Number(userId), Number(limit)]
+        [Number(userId), safeLimit]
       );
     }
-    return db.query('SELECT * FROM ai_usage_ledger ORDER BY id DESC LIMIT ?', [Number(limit)]);
+    return db.query('SELECT * FROM ai_usage_ledger ORDER BY id DESC LIMIT ?', [safeLimit]);
   },
 
   async setQuotas(userId, { softLimitUnits, hardLimitUnits }) {

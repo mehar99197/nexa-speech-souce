@@ -175,7 +175,7 @@ CREATE TABLE IF NOT EXISTS render_jobs (
   project_id VARCHAR(80) NULL,
   modality VARCHAR(40) NOT NULL,
   status ENUM('queued','leased','running','completed','partial_failed','failed','cancelled') NOT NULL DEFAULT 'queued',
-  idempotency_key VARCHAR(160) NULL UNIQUE,
+  idempotency_key VARCHAR(160) NULL,
   provider_id BIGINT UNSIGNED NULL,
   worker_id VARCHAR(80) NULL,
   priority INT NOT NULL DEFAULT 10,
@@ -189,6 +189,9 @@ CREATE TABLE IF NOT EXISTS render_jobs (
   error_message VARCHAR(500) NULL,
   created_at VARCHAR(40) NOT NULL,
   updated_at VARCHAR(40) NOT NULL,
+  -- SECURITY: idempotency is scoped per user. A global UNIQUE(idempotency_key)
+  -- let one user hijack another user's key (and 500'd their legitimate reuse).
+  UNIQUE KEY uq_user_idempotency (user_id, idempotency_key),
   INDEX idx_jobs_lease (status, lease_expires_at, priority, id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 

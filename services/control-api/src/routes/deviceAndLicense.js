@@ -5,12 +5,14 @@ const DeviceAuth = require('../models/DeviceAuth');
 const { signLicenseToken } = require('../utils/jwt');
 const { ok, fail, asyncHandler } = require('../utils/respond');
 const { requireAuth } = require('../middleware/auth');
+const { deviceCodeLimiter, deviceApproveLimiter, devicePollLimiter } = require('../middleware/rateLimits');
 const config = require('../config/env');
 const db = require('../config/db');
 
 // RFC 8628 Step 1: Desktop Tauri app requests a pairing code (`ABCD-1234`)
 router.post(
   '/device/code',
+  deviceCodeLimiter,
   asyncHandler(async (req, res) => {
     const deviceFingerprint = String(req.body?.deviceFingerprint || '').trim();
     if (deviceFingerprint.length < 8) {
@@ -35,6 +37,7 @@ router.post(
 // RFC 8628 Step 2: Signed-in browser user approves `ABCD-1234` on `/activate`
 router.post(
   '/device/approve',
+  deviceApproveLimiter,
   requireAuth,
   asyncHandler(async (req, res) => {
     const approved = await DeviceAuth.approveByUserCode(req.body?.userCode, req.user.id);
@@ -53,6 +56,7 @@ router.post(
 // RFC 8628 Step 3: Desktop app polls with `deviceCode` -> receives `ndt_*` + 15m Ed25519 License JWT
 router.post(
   '/device/poll',
+  devicePollLimiter,
   asyncHandler(async (req, res) => {
     const deviceCode = String(req.body?.deviceCode || '');
     const deviceFingerprint = String(req.body?.deviceFingerprint || '');
@@ -81,6 +85,28 @@ router.post(
   })
 );
 
+// RFC 8628 handoff status (`GET /api/device/handoff?user_code=ABCD-1234`):
+// the `/activate` page and the desktop deep-link handler poll this read-only
+// endpoint for the pairing state. It NEVER returns secrets — the `ndt_*`
+// device token and Ed25519 license JWT are only issued via `/device/poll`
+// to the holder of the matching `deviceCode`.
+router.get(
+  '/device/handoff',
+  asyncHandler(async (req, res) => {
+    const row = await DeviceAuth.findCodeByUserCode(req.query?.user_code);
+    if (!row) return fail(res, 'INVALID_CODE', 'Pairing code not found', 404);
+    return ok(res, {
+      status: row.status,
+      user_code: row.user_code,
+      device_name: row.device_name,
+      verification_uri: `${config.FRONTEND_URL}/activate`,
+      handoff_uri: `nexaspeech://app-handoff/callback?state=${encodeURIComponent(row.user_code)}`,
+      expires_at: row.expires_at,
+      last_polled_at: row.last_polled_at,
+    });
+  })
+);
+
 router.get(
   '/device/list',
   requireAuth,
@@ -96,6 +122,30 @@ router.delete(
   asyncHandler(async (req, res) => {
     const revoked = await DeviceAuth.revokeById(req.user.id, req.params.id);
     return ok(res, { revoked });
+  })
+);
+
+// Mint a fresh 15-minute Ed25519 offline entitlement token (`POST /api/license/token`,
+// CONTRACT.md §3). Accepts any authenticated caller (customer JWT, paired
+// `ndt_*` device token, or developer API key via requireAuth); the token is
+// bound to the caller's account + device fingerprint and verified offline in
+// Tauri Rust via `ed25519-dalek` (`alg == "EdDSA"`, `iss == "nexaspeech-control"`).
+router.post(
+  '/license/token',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const deviceFingerprint = String(req.body?.deviceFingerprint || req.body?.device_fingerprint || 'desktop_studio');
+    const licenseJwt = signLicenseToken({
+      userId: req.user.id,
+      deviceFingerprint,
+      plan: req.user.plan || 'pro',
+    });
+    return ok(res, {
+      licenseJwt,
+      ttlSeconds: 900,
+      issuer: 'nexaspeech-control',
+      product: 'nexaspeech',
+    });
   })
 );
 

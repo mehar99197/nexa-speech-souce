@@ -4,7 +4,7 @@
 
 1. **Milestone 1.1 — Governance, Shared Contracts & Headless Control Foundation**
    - `.claude/` contracts (`CLAUDE.md`, `CONTRACT.md`, `PLAN.md`, `STRUCTURE.md`)
-   - `packages/shared-contract`: Polymorphic `VoiceSettings` (`v2`, `flash_v2_5`, `v4`), `TextDraftV4Schema` (forbidding `blob:` URLs, `<48 KiB` unload payload check), `AgentWorkflowSchema` (`nodes` + `edges`, no Twilio), `RenderJobSchema`, and `LicenseClaimsSchema`.
+   - `packages/shared-contract`: Polymorphic `VoiceSettings` (`v2`, `flash_v2_5`, `v4`, `oss_zeroshot`), `TextDraftV4Schema` (forbidding `blob:` URLs, `<48 KiB` unload payload check), `AgentWorkflowRequestSchema` (`nodes` + `edges`, no Twilio), `RenderJobSchema` (+ `RenderJobSceneSchema`, `RenderJobLeaseSchema`, `RenderJobCreateRequestSchema`, `UsageLedgerEntrySchema`), and `LicenseClaimsSchema` (alias of `LicenseTokenClaimsSchema`, 15-minute Ed25519 JWT).
    - `services/control-api`: Hostinger-safe Node.js + MariaDB 11.8 (`pool <= 8`, `UV_THREADPOOL_SIZE=2`, `READ COMMITTED`) + embedded relational `node:sqlite` driver for zero-daemon local/CI verification; Ed25519 license minting; RFC 8628 `/activate` pairing; AES-256-GCM `/root/ai-providers` router; transactional `render_jobs` lease queue (`FOR UPDATE SKIP LOCKED`); double-entry `ai_usage_ledger` holds/settlements/refunds; SSE (`X-Accel-Buffering: no`) + HTTP poll fallback.
 
 2. **Milestone 1.2 — Phase 1 Priority 1 (HeyGen v4 Parity & Advances)**

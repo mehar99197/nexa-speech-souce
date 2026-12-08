@@ -134,6 +134,18 @@ export const LicenseTokenClaimsSchema = z.object({
   exp: z.number().int(),
 });
 
+/**
+ * Canonical name for the license-token claims (see PLAN.md Milestone 1.1).
+ * Minted by `services/control-api` (`signLicenseToken`, 15-minute Ed25519
+ * JWT) and verified offline by the Tauri Rust `ed25519-dalek` guard.
+ */
+export const LicenseClaimsSchema = LicenseTokenClaimsSchema;
+export type LicenseClaims = z.infer<typeof LicenseClaimsSchema>;
+export type LicenseTokenClaims = z.infer<typeof LicenseTokenClaimsSchema>;
+
+/** License token TTL: 15 minutes (900s), matching `LICENSE_TOKEN_TTL_SECONDS`. */
+export const LICENSE_TOKEN_TTL_SECONDS = 15 * 60;
+
 export const RenderJobStatusSchema = z.enum([
   'queued',
   'leased',
@@ -143,6 +155,133 @@ export const RenderJobStatusSchema = z.enum([
   'failed',
   'cancelled',
 ]);
+
+/** Per-scene checkpoint status in `render_job_scenes` (MariaDB 11.8). */
+export const RenderJobSceneStatusSchema = z.enum(['queued', 'completed', 'failed', 'refunded']);
+
+export const RenderJobSceneSchema = z.object({
+  id: z.number().int().positive().optional(),
+  job_id: z.string().min(1),
+  scene_idx: z.number().int().nonnegative(),
+  scene_id: z.string().min(1),
+  /** SHA-256 of `model + voice + settings + text + avatar_look` (see canonicalSceneCheckpointInput). */
+  content_hash: z.string().length(64),
+  units: z.number().int().nonnegative().default(100),
+  status: RenderJobSceneStatusSchema.default('queued'),
+  r2_key: z.string().nullable().optional(),
+  c2pa_manifest_json: z.string().nullable().optional(),
+  error_message: z.string().nullable().optional(),
+  updated_at: z.string().optional(),
+});
+
+export type RenderJobScene = z.infer<typeof RenderJobSceneSchema>;
+
+/**
+ * Render job record — mirrors the `render_jobs` table (migration
+ * `001_initial_mariadb118.sql`) as read back by `RenderJobQueue`.
+ * `payload_json` holds the original submission payload (scenes, text, settings);
+ * `c2pa_manifest_json` holds the C2PA manifest once the job completes.
+ */
+export const RenderJobSchema = z.object({
+  id: z.string().min(1),
+  user_id: z.number().int().positive(),
+  project_id: z.string().nullable().optional(),
+  modality: z.enum(MODALITIES),
+  status: RenderJobStatusSchema.default('queued'),
+  idempotency_key: z.string().nullable().optional(),
+  provider_id: z.number().int().positive().nullable().optional(),
+  worker_id: z.string().nullable().optional(),
+  priority: z.number().int().default(10),
+  lease_expires_at: z.string().nullable().optional(),
+  progress_pct: z.number().int().min(0).max(100).default(0),
+  total_scenes: z.number().int().nonnegative().default(1),
+  completed_scenes: z.number().int().nonnegative().default(0),
+  payload_json: z.string().default('{}'),
+  output_r2_key: z.string().nullable().optional(),
+  c2pa_manifest_json: z.string().nullable().optional(),
+  error_message: z.string().nullable().optional(),
+  created_at: z.string(),
+  updated_at: z.string(),
+});
+
+export type RenderJob = z.infer<typeof RenderJobSchema>;
+
+/**
+ * `POST /api/v1/text_draft.generate` (and other render submissions) enqueue
+ * request — mirrors `RenderJobQueue.enqueueJob` parameters. `idempotency_key`
+ * deduplicates (`retries: 0`); scenes already completed under the same
+ * `content_hash` are served from the R2 cache and charged 0 units.
+ */
+export const RenderJobCreateRequestSchema = z.object({
+  project_id: z.string().nullable().optional(),
+  modality: z.enum(MODALITIES).default('avatar_video'),
+  idempotency_key: z.string().min(1).max(160).optional(),
+  priority: z.number().int().min(1).max(100).default(10),
+  scenes: z.array(z.object({
+    scene_id: z.string().min(1),
+    text: z.string().default(''),
+    voice_id: z.string().optional(),
+    avatar_engine: z.string().optional(),
+    look_id: z.string().optional(),
+    avatar_id: z.string().optional(),
+    settings: z.record(z.unknown()).optional(),
+    units: z.number().int().positive().max(100_000).optional(),
+    content_hash: z.string().length(64).optional(),
+  })).min(1).max(200),
+  payload: z.record(z.unknown()).default({}),
+});
+
+export type RenderJobCreateRequest = z.infer<typeof RenderJobCreateRequestSchema>;
+
+/**
+ * Lease claim response handed to a GPU worker by
+ * `POST /api/worker/leases/claim` (`RenderJobQueue.claimLeases`).
+ * Leases last 2 minutes (`LEASE_DURATION_MS`); expired leases are
+ * re-claimable via `FOR UPDATE SKIP LOCKED`. `presigned_put_url` is the
+ * direct-to-R2 upload target for the rendered scene output.
+ */
+export const RenderJobLeaseSchema = z.object({
+  job_id: z.string().min(1),
+  modality: z.enum(MODALITIES),
+  resolution: z.enum(['720p', '1080p', '2k', '4k']).default('1080p'),
+  lease_expires_at: z.string(),
+  scenes: z.array(z.object({
+    scene_idx: z.number().int().nonnegative(),
+    scene_id: z.string().min(1),
+    content_hash: z.string().length(64),
+    status: RenderJobSceneStatusSchema,
+    text: z.string().default(''),
+    voice_id: z.string().default('voice_aria_v4'),
+    avatar_engine: z.string().default('musetalk_oss'),
+    r2_key: z.string(),
+    presigned_put_url: z.string().url(),
+  })).min(1),
+});
+
+export type RenderJobLease = z.infer<typeof RenderJobLeaseSchema>;
+
+/** Double-entry usage ledger entry types (`ai_usage_ledger`). */
+export const UsageLedgerEntryTypeSchema = z.enum(['hold', 'settle', 'refund', 'admin_grant', 'admin_adjust']);
+
+/**
+ * Append-only `ai_usage_ledger` row. Balance rule (see `UsageLedger`):
+ * `available = min(hard_limit, granted) - (held + settled - refunded)`,
+ * where `granted` sums `admin_grant` + `admin_adjust` units.
+ */
+export const UsageLedgerEntrySchema = z.object({
+  id: z.number().int().positive().optional(),
+  user_id: z.number().int().positive(),
+  entry_type: UsageLedgerEntryTypeSchema,
+  modality: z.enum(MODALITIES),
+  units: z.number().int(),
+  provider_id: z.number().int().positive().nullable().optional(),
+  job_id: z.string().nullable().optional(),
+  scene_idx: z.number().int().nonnegative().nullable().optional(),
+  note: z.string().max(255).nullable().optional(),
+  created_at: z.string(),
+});
+
+export type UsageLedgerEntry = z.infer<typeof UsageLedgerEntrySchema>;
 
 export const SseJobEventSchema = z.object({
   seq: z.number().int().positive(),

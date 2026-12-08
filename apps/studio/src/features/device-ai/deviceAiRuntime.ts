@@ -107,7 +107,10 @@ export async function prefetchOnnxWeightsIdle(
         memoryWeightCache.add(modelUrl);
         if (typeof caches !== 'undefined') {
           const cache = await caches.open(ONNX_CACHE_BUCKET);
-          await cache.put(modelUrl, new Response(bytes, { headers: { 'Content-Type': 'application/octet-stream' } }));
+          // Copy into a fresh ArrayBuffer: Response body typing requires
+          // ArrayBuffer (not a generic Uint8Array<ArrayBufferLike> view).
+          const body = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+          await cache.put(modelUrl, new Response(body, { headers: { 'Content-Type': 'application/octet-stream' } }));
         }
         resolve(true);
       } catch {

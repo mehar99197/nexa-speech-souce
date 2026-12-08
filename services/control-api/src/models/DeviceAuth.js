@@ -51,6 +51,12 @@ const DeviceAuth = {
     return { id, deviceCode, userCode, expiresAt, interval: POLL_INTERVAL_SECONDS };
   },
 
+  async findCodeByUserCode(rawUserCode) {
+    const code = normaliseUserCode(rawUserCode);
+    if (!code) return null;
+    return db.queryOne('SELECT * FROM device_codes WHERE user_code = ? ORDER BY id DESC LIMIT 1', [code]);
+  },
+
   async approveByUserCode(rawUserCode, userId) {
     const code = normaliseUserCode(rawUserCode);
     if (!code) return null;

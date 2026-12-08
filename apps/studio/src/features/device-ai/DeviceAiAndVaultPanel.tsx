@@ -9,6 +9,7 @@ import {
   listVaultClips,
   type VaultClipItem,
 } from '../privacy-vault/PrivacyVault';
+import { EmptyState } from '../../components/StateViews';
 
 export function DeviceAiAndVaultPanel() {
   const [runLog, setRunLog] = useState<string[]>([]);
@@ -62,11 +63,11 @@ export function DeviceAiAndVaultPanel() {
 
   return (
     <div className="grid grid-cols-1 md:grid-cols-2 gap-5 text-xs">
-      <div className="rounded-xl border border-slate-700/60 bg-slate-900/70 p-4 space-y-3">
-        <h3 className="text-sm font-bold text-white">
+      <div className="rounded-xl border border-[var(--nx-border-strong)] bg-[var(--nx-panel)] p-4 space-y-3">
+        <h3 className="text-sm font-bold text-[var(--nx-text)]">
           Priority 3 — Zero-Stall Device AI (Run #1 Cloud + Idle Prefetch → Run #2 Local 25% iSTFT)
         </h3>
-        <p className="text-slate-400">
+        <p className="text-[var(--nx-muted)]">
           Run #1 returns immediately from Cloud while `requestIdleCallback` prefetches ONNX weights into `CacheStorage`.
           Run #2 executes locally via 25%-compute single-stem vocal subtraction (`bgm = mix - vocals`).
         </p>
@@ -78,16 +79,25 @@ export function DeviceAiAndVaultPanel() {
         >
           Execute Stem Isolation Pass
         </button>
-        <ul data-testid="device-ai-log" className="space-y-1 font-mono text-emerald-300">
+        <ul data-testid="device-ai-log" role="log" aria-live="polite" aria-label="Device AI run log" className="space-y-1 font-mono text-[var(--nx-success-text)]">
           {runLog.map((entry, idx) => (
             <li key={idx}>{entry}</li>
           ))}
         </ul>
+        {runLog.length === 0 && (
+          <p className="text-[var(--nx-muted)]">No runs yet — execute a stem isolation pass to see the log.</p>
+        )}
       </div>
 
-      <div className="rounded-xl border border-slate-700/60 bg-slate-900/70 p-4 space-y-3">
-        <h3 className="text-sm font-bold text-white">IndexedDB Privacy Vault &amp; Bulk ZIP Export</h3>
-        <p className="text-slate-400">Stored local clips: {clips.length}</p>
+      <div className="rounded-xl border border-[var(--nx-border-strong)] bg-[var(--nx-panel)] p-4 space-y-3">
+        <h3 className="text-sm font-bold text-[var(--nx-text)]">IndexedDB Privacy Vault &amp; Bulk ZIP Export</h3>
+        <p className="text-[var(--nx-muted)]">Stored local clips: {clips.length}</p>
+        {clips.length === 0 && (
+          <EmptyState
+            title="Your Privacy Vault is empty"
+            body="Clips you synthesize in Expressive TTS & Voice Lab are saved here on-device only. Nothing leaves this browser until you export it."
+          />
+        )}
         <button
           type="button"
           data-testid="btn-export-vault-zip"
@@ -97,7 +107,7 @@ export function DeviceAiAndVaultPanel() {
           Bundle Privacy Vault (.ZIP)
         </button>
         {zipByteCount !== null && (
-          <p data-testid="vault-zip-ready" className="text-sky-300 font-mono">
+          <p data-testid="vault-zip-ready" role="status" className="text-[var(--nx-accent-text)] font-mono">
             Generated valid PKZIP archive ({zipByteCount} bytes)
           </p>
         )}

@@ -23,6 +23,9 @@ const MARIA_CLAIM_SQL = `
 const jobEventsBus = new EventEmitter();
 jobEventsBus.setMaxListeners(200);
 const jobEventHistory = new Map(); // jobId -> Array<SseEvent>
+// SECURITY: bound the history map — without eviction every completed job's
+// events stayed in memory for the life of the process (unbounded growth).
+const MAX_SSE_JOB_HISTORIES = 500;
 
 function emitJobEvent(jobId, payload) {
   const list = jobEventHistory.get(jobId) || [];
@@ -35,6 +38,10 @@ function emitJobEvent(jobId, payload) {
   };
   list.push(fullEvent);
   if (list.length > 200) list.shift();
+  if (!jobEventHistory.has(jobId) && jobEventHistory.size >= MAX_SSE_JOB_HISTORIES) {
+    // Evict the oldest job history (Map preserves insertion order).
+    jobEventHistory.delete(jobEventHistory.keys().next().value);
+  }
   jobEventHistory.set(jobId, list);
   jobEventsBus.emit(jobId, fullEvent);
   return fullEvent;
@@ -71,10 +78,13 @@ const RenderJobQueue = {
     scenes = [],
     payload = {},
   }) {
+    // SECURITY (fix): idempotency keys are scoped per-user. A global lookup let
+    // one user replay another user's key and receive their job (cross-user
+    // job hijack / data leak). Keys are only deduplicated within the caller's account.
     if (idempotencyKey) {
       const existing = await db.queryOne(
-        'SELECT * FROM render_jobs WHERE idempotency_key = ?',
-        [String(idempotencyKey)]
+        'SELECT * FROM render_jobs WHERE idempotency_key = ? AND user_id = ?',
+        [String(idempotencyKey), Number(userId)]
       );
       if (existing) {
         const existingScenes = await db.query(
@@ -101,11 +111,17 @@ const RenderJobQueue = {
       for (let idx = 0; idx < normalizedScenes.length; idx += 1) {
         const sc = normalizedScenes[idx];
         const contentHash = sc.content_hash || hashScene(sc);
+        // SECURITY (fix): the content-addressed scene cache is scoped to the
+        // requesting user. Previously any user whose scene hashed identically
+        // to another user's completed scene was handed that user's R2 output
+        // key for free (cross-user media leak + quota bypass).
         const cached = await tx.queryOne(
-          `SELECT r2_key, c2pa_manifest_json FROM render_job_scenes
-            WHERE content_hash = ? AND status = 'completed' AND r2_key IS NOT NULL
+          `SELECT s.r2_key, s.c2pa_manifest_json FROM render_job_scenes s
+             JOIN render_jobs j ON j.id = s.job_id
+            WHERE s.content_hash = ? AND s.status = 'completed' AND s.r2_key IS NOT NULL
+              AND j.user_id = ?
             LIMIT 1`,
-          [contentHash]
+          [contentHash, Number(userId)]
         );
         const units = Math.max(10, Number(sc.units) || 100);
         if (cached) {
@@ -253,11 +269,15 @@ const RenderJobQueue = {
     });
   },
 
-  async checkpointScene({ jobId, sceneIdx, r2Key, contentHash = null, c2paManifest = null }) {
+  async checkpointScene({ jobId, sceneIdx, r2Key, contentHash = null, c2paManifest = null, workerId = null }) {
     const now = new Date().toISOString();
     const outcome = await db.withTransaction(async (tx) => {
       const job = await tx.queryOne('SELECT * FROM render_jobs WHERE id = ?', [jobId]);
       if (!job) return null;
+      // SECURITY: a worker may only checkpoint a job currently leased to it.
+      // Without this, any HMAC-authenticated worker could mark any other
+      // worker's scenes complete (or poison their r2_key / c2pa manifest).
+      if (workerId !== null && job.worker_id !== workerId) return 'NOT_LEASED_TO_WORKER';
       const scene = await tx.queryOne(
         'SELECT * FROM render_job_scenes WHERE job_id = ? AND scene_idx = ?',
         [jobId, Number(sceneIdx)]
@@ -306,6 +326,7 @@ const RenderJobQueue = {
     });
 
     if (!outcome) return null;
+    if (outcome === 'NOT_LEASED_TO_WORKER') return outcome;
     emitJobEvent(jobId, {
       event: 'scene_completed',
       scene_idx: Number(sceneIdx),
@@ -328,11 +349,15 @@ const RenderJobQueue = {
    * Partial-failure handler: keeps scenes `0..k-1` cached & settled, marks scenes `k..N-1`
    * refunded/failed, and automatically refunds all unrendered scene holds back to `ai_usage_ledger`.
    */
-  async failFromScene({ jobId, failedSceneIdx, errorMessage = 'Upstream render error' }) {
+  async failFromScene({ jobId, failedSceneIdx, errorMessage = 'Upstream render error', workerId = null }) {
     const now = new Date().toISOString();
     const res = await db.withTransaction(async (tx) => {
       const job = await tx.queryOne('SELECT * FROM render_jobs WHERE id = ?', [jobId]);
       if (!job) return null;
+      // SECURITY: same lease-ownership check as checkpointScene (see above).
+      // Admin/user refund paths pass no workerId and are already ownership-
+      // checked by their route handlers.
+      if (workerId !== null && job.worker_id !== workerId) return 'NOT_LEASED_TO_WORKER';
 
       const scenes = await tx.query(
         'SELECT * FROM render_job_scenes WHERE job_id = ? ORDER BY scene_idx ASC',
@@ -373,6 +398,7 @@ const RenderJobQueue = {
     });
 
     if (!res) return null;
+    if (res === 'NOT_LEASED_TO_WORKER') return res;
     emitJobEvent(jobId, {
       event: res.jobStatus === 'partial_failed' ? 'job_partial_failed' : 'job_failed',
       scene_idx: Number(failedSceneIdx),
@@ -436,6 +462,140 @@ const RenderJobQueue = {
       });
     }
     return resumed;
+  },
+
+  /**
+   * Worker finalization (`POST /api/worker/leases/:id/complete`, CONTRACT.md §3):
+   * the worker has checkpointed every scene and composited the final output.
+   * Idempotent when the job is already `completed`; refuses (409-shape
+   * `{ complete: false, remaining }`) while any scene is still unrendered so
+   * a worker cannot silently drop scenes — it must checkpoint or fail first.
+   */
+  async completeJob({ jobId, outputR2Key = null, c2paManifest = null }) {
+    const now = new Date().toISOString();
+    const res = await db.withTransaction(async (tx) => {
+      const job = await tx.queryOne('SELECT * FROM render_jobs WHERE id = ?', [jobId]);
+      if (!job) return null;
+      if (job.status === 'completed') {
+        // Already finished by the final checkpoint: still record the worker's
+        // composited final output key if one is supplied now.
+        if (outputR2Key && outputR2Key !== job.output_r2_key) {
+          await tx.execute(
+            `UPDATE render_jobs
+                SET output_r2_key = ?, c2pa_manifest_json = COALESCE(?, c2pa_manifest_json), updated_at = ?
+              WHERE id = ?`,
+            [outputR2Key, c2paManifest ? JSON.stringify(c2paManifest) : null, now, jobId]
+          );
+          const refreshed = await tx.queryOne('SELECT * FROM render_jobs WHERE id = ?', [jobId]);
+          return { alreadyCompleted: true, job: refreshed };
+        }
+        return { alreadyCompleted: true, job };
+      }
+      const scenes = await tx.query(
+        'SELECT * FROM render_job_scenes WHERE job_id = ? ORDER BY scene_idx ASC',
+        [jobId]
+      );
+      const remaining = scenes.filter((s) => s.status !== 'completed');
+      if (remaining.length > 0) {
+        return {
+          complete: false,
+          job,
+          remaining: remaining.map((s) => ({ scene_idx: Number(s.scene_idx), status: s.status })),
+        };
+      }
+      const finalKey = outputR2Key || job.output_r2_key;
+      await tx.execute(
+        `UPDATE render_jobs
+            SET status = 'completed', completed_scenes = ?, progress_pct = 100,
+                output_r2_key = COALESCE(?, output_r2_key),
+                c2pa_manifest_json = COALESCE(?, c2pa_manifest_json), updated_at = ?
+          WHERE id = ?`,
+        [
+          scenes.length,
+          finalKey,
+          c2paManifest ? JSON.stringify(c2paManifest) : null,
+          now,
+          jobId,
+        ]
+      );
+      const updated = await tx.queryOne('SELECT * FROM render_jobs WHERE id = ?', [jobId]);
+      return { complete: true, job: updated };
+    });
+
+    if (!res) return null;
+    if (res.complete && !res.alreadyCompleted) {
+      emitJobEvent(jobId, {
+        event: 'job_completed',
+        r2_key: res.job.output_r2_key,
+        preview_url: res.job.output_r2_key ? `${config.R2_PUBLIC_BASE_URL}/${res.job.output_r2_key}` : null,
+        progress_pct: 100,
+      });
+    }
+    return res;
+  },
+
+  /**
+   * Admin cancellation (`POST /api/admin/jobs/:id/cancel`): refunds every
+   * unrendered scene hold back to `ai_usage_ledger`, keeps completed scenes
+   * settled, and moves the job to `cancelled` (never deletes history).
+   * Idempotent on an already-cancelled job.
+   */
+  async cancelJob(jobId, reason = 'Cancelled by admin') {
+    const now = new Date().toISOString();
+    const res = await db.withTransaction(async (tx) => {
+      const job = await tx.queryOne('SELECT * FROM render_jobs WHERE id = ?', [jobId]);
+      if (!job) return null;
+      if (job.status === 'cancelled') {
+        return { jobStatus: 'cancelled', alreadyCancelled: true, completedCount: Number(job.completed_scenes), refundedUnits: 0 };
+      }
+      if (job.status === 'completed') {
+        const err = new Error('Completed jobs cannot be cancelled; use refund for unrendered scenes');
+        err.code = 'JOB_ALREADY_COMPLETED';
+        throw err;
+      }
+
+      const scenes = await tx.query(
+        'SELECT * FROM render_job_scenes WHERE job_id = ? ORDER BY scene_idx ASC',
+        [jobId]
+      );
+      let refundedUnits = 0;
+      let completedCount = 0;
+      for (const sc of scenes) {
+        if (sc.status === 'completed') {
+          completedCount += 1;
+          continue;
+        }
+        await tx.execute(
+          `UPDATE render_job_scenes SET status = 'refunded', error_message = ?, updated_at = ? WHERE id = ?`,
+          [String(reason).slice(0, 480), now, sc.id]
+        );
+        refundedUnits += await UsageLedger.refundSceneInTx(tx, {
+          userId: job.user_id,
+          modality: job.modality,
+          units: sc.units,
+          jobId: job.id,
+          sceneIdx: sc.scene_idx,
+          reason: `Admin cancel: ${reason}`,
+        });
+      }
+
+      const pct = Math.round((completedCount / Math.max(1, scenes.length)) * 100);
+      await tx.execute(
+        `UPDATE render_jobs SET status = 'cancelled', completed_scenes = ?, progress_pct = ?, error_message = ?, updated_at = ? WHERE id = ?`,
+        [completedCount, pct, String(reason).slice(0, 480), now, jobId]
+      );
+      return { jobStatus: 'cancelled', completedCount, refundedUnits, pct };
+    });
+
+    if (!res) return null;
+    if (!res.alreadyCancelled) {
+      emitJobEvent(jobId, {
+        event: 'job_cancelled',
+        refunded_units: res.refundedUnits,
+        progress_pct: res.pct,
+      });
+    }
+    return res;
   },
 
   async getJobWithScenes(jobId) {

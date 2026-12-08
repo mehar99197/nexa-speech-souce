@@ -16,7 +16,7 @@ const deviceAndLicenseRoutes = require('./routes/deviceAndLicense');
 const studioV1Routes = require('./routes/studioV1');
 const workerLeaseRoutes = require('./routes/workerLeases');
 const { adminRouter, rootRouter } = require('./routes/adminAndRoot');
-const { developerRouter, mcpRouter, billingRouter } = require('./routes/developerAndBilling');
+const { developerRouter, mcpRouter, billingRouter, stripeWebhookRouter } = require('./routes/developerAndBilling');
 
 function createApp() {
   const app = express();
@@ -55,6 +55,19 @@ function createApp() {
   // Capture rawBody on worker HMAC routes for exact SHA-256 verification
   app.use(
     '/api/worker',
+    express.json({
+      limit: '2mb',
+      verify: (req, _res, buf) => {
+        req.rawBody = Buffer.from(buf);
+      },
+    })
+  );
+  // Capture rawBody on Stripe webhook route: signature verification must run
+  // over the exact bytes Stripe signed, not a re-serialized JSON object.
+  // Mounted on '/api/webhooks' (Backend): the webhook lives at canonical
+  // POST /api/webhooks/stripe per CONTRACT.md §3, not under /api/billing.
+  app.use(
+    '/api/webhooks',
     express.json({
       limit: '2mb',
       verify: (req, _res, buf) => {
@@ -101,6 +114,7 @@ function createApp() {
   app.use('/api/root', rootRouter);
   app.use('/api/mcp', mcpRouter);
   app.use('/api/billing', billingRouter);
+  app.use('/api/webhooks', stripeWebhookRouter);
   app.use('/v1', developerRouter);
 
   app.use((_req, res) => fail(res, 'NOT_FOUND', 'Endpoint not found', 404));

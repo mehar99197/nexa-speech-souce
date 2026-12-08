@@ -17,7 +17,32 @@ const aiRouter = require('../services/aiRouter');
 const RenderJobQueue = require('../models/RenderJobQueue');
 const { synthesizePlayableSpeechWav } = require('../adapters/edgeTtsFreeAdapter');
 const { ok, fail, asyncHandler } = require('../utils/respond');
-const { requireAuth, optionalAuth } = require('../middleware/auth');
+const { requireAuth, optionalAuth, allowQueryToken } = require('../middleware/auth');
+
+/**
+ * SECURITY: upload-URL signatures use a purpose-separated key derived from
+ * WORKER_HMAC_SECRET via HKDF (info `nexaspeech-upload-signing-v1`), never the
+ * raw worker secret — a leaked upload signature must not double as worker
+ * HMAC material and vice versa. NOTE: these are still STUB signatures until
+ * real R2/S3 presigning lands (see SECURITY-REVIEW.md); no storage backend
+ * validates them today.
+ */
+function signUploadPart(r2Key, partNumber) {
+  const derived = Buffer.from(
+    crypto.hkdfSync(
+      'sha256',
+      Buffer.from(String(config.WORKER_HMAC_SECRET || ''), 'utf8'),
+      Buffer.alloc(0),
+      Buffer.from('nexaspeech-upload-signing-v1', 'utf8'),
+      32
+    )
+  );
+  return crypto
+    .createHmac('sha256', derived)
+    .update(`${r2Key}:${partNumber}`)
+    .digest('hex')
+    .slice(0, 24);
+}
 
 function similarityScore(expected, spoken) {
   const norm = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9\s]/g, '').split(/\s+/).filter(Boolean);
@@ -188,10 +213,19 @@ router.get(
       [userId]
     );
     return ok(res, {
-      avatars: rows.map((r) => ({
-        ...r,
-        looks: JSON.parse(r.looks_json || '[]'),
-      })),
+      // SECURITY: never expose another user's consent phrase or training
+      // media key. `expected_consent_phrase` would let anyone pass the
+      // consent check for someone else's twin; `training_media_r2_key`
+      // points at their private training footage.
+      avatars: rows.map((r) => {
+        const own = Number(r.user_id) === Number(userId);
+        const { expected_consent_phrase: _phrase, training_media_r2_key: _media, ...rest } = r;
+        return {
+          ...rest,
+          ...(own ? { expected_consent_phrase: _phrase, training_media_r2_key: _media } : {}),
+          looks: JSON.parse(r.looks_json || '[]'),
+        };
+      }),
     });
   })
 );
@@ -428,7 +462,20 @@ router.post(
     for (const sc of draft.text_draft.scenes) {
       if (sc.avatar_id) {
         const avatarRow = await db.queryOne('SELECT * FROM avatar_twins WHERE id = ?', [sc.avatar_id]);
-        if (avatarRow && avatarRow.kind !== 'stock' && avatarRow.consent_status !== 'approved') {
+        // SECURITY (fix): fail closed on unknown avatar_id. Previously a
+        // missing row skipped the gate entirely, so any invented avatar_id
+        // rendered without consent. Only platform-seeded `stock` avatars
+        // (kind === 'stock', consent pre-approved at seed time) are exempt.
+        if (!avatarRow) {
+          return fail(
+            res,
+            'AVATAR_NOT_FOUND',
+            `Avatar '${sc.avatar_id}' does not exist; cannot verify AI consent`,
+            404,
+            { avatar_id: sc.avatar_id }
+          );
+        }
+        if (avatarRow.kind !== 'stock' && avatarRow.consent_status !== 'approved') {
           return fail(
             res,
             'CONSENT_REQUIRED',
@@ -594,6 +641,7 @@ router.post(
     const storyboard = {
       agent_plan_id: `va_${crypto.randomUUID().slice(0, 12)}`,
       provider_used: planned.providerUsed,
+      prompt: prompt.slice(0, 500),
       scenes: [
         {
           scene_id: 'va_scene_1',
@@ -611,7 +659,50 @@ router.post(
         },
       ],
     };
+    // Persist the storyboard so per-scene edits (`edit_scene`) and later
+    // generation can load it back by `agent_plan_id`.
+    const now = new Date().toISOString();
+    await db.execute(
+      `INSERT INTO projects_v4 (id, user_id, kind, title, resolution, aspect_ratio, draft_json, version_num, created_at, updated_at)
+       VALUES (?, ?, 'video_agent_v2', ?, '1080p', '16:9', ?, 1, ?, ?)`,
+      [storyboard.agent_plan_id, req.user.id, `Video Agent: ${prompt.slice(0, 80)}`, JSON.stringify(storyboard), now, now]
+    );
     return ok(res, storyboard, 201);
+  })
+);
+
+// Per-scene storyboard edit (`POST /api/v1/video_agent/:id/edit_scene`,
+// CONTRACT.md §3): patches one scene's hook/narration/avatar engine/
+// Hyperframes template in place and returns the updated storyboard.
+router.post(
+  '/video_agent/:id/edit_scene',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const row = await db.queryOne(
+      "SELECT * FROM projects_v4 WHERE id = ? AND kind = 'video_agent_v2'",
+      [req.params.id]
+    );
+    if (!row) return fail(res, 'NOT_FOUND', 'Video agent plan not found', 404);
+    if (Number(row.user_id) !== Number(req.user.id)) {
+      return fail(res, 'FORBIDDEN', 'Plan belongs to another user', 403);
+    }
+    const storyboard = JSON.parse(row.draft_json);
+    const sceneId = String(req.body?.scene_id || '');
+    const scene = (storyboard.scenes || []).find((s) => s.scene_id === sceneId);
+    if (!scene) return fail(res, 'SCENE_NOT_FOUND', `Scene '${sceneId}' not found in plan`, 404);
+
+    const patch = req.body?.patch || req.body || {};
+    for (const field of ['hook', 'narration', 'avatar_engine', 'hyperframes_template']) {
+      if (typeof patch[field] === 'string' && patch[field].trim()) {
+        scene[field] = patch[field].slice(0, 2000);
+      }
+    }
+    const now = new Date().toISOString();
+    await db.execute(
+      'UPDATE projects_v4 SET draft_json = ?, version_num = version_num + 1, updated_at = ? WHERE id = ?',
+      [JSON.stringify(storyboard), now, row.id]
+    );
+    return ok(res, { ...storyboard, updated_scene_id: sceneId });
   })
 );
 
@@ -826,11 +917,7 @@ router.post(
 
     const parts = Array.from({ length: Math.min(partCount, 320) }, (_, idx) => ({
       partNumber: idx + 1,
-      putUrl: `${config.R2_PUBLIC_BASE_URL}/multipart/${r2Key}?partNumber=${idx + 1}&sig=${crypto
-        .createHmac('sha256', config.WORKER_HMAC_SECRET)
-        .update(`${r2Key}:${idx + 1}`)
-        .digest('hex')
-        .slice(0, 24)}`,
+      putUrl: `${config.R2_PUBLIC_BASE_URL}/multipart/${r2Key}?partNumber=${idx + 1}&sig=${signUploadPart(r2Key, idx + 1)}`,
     }));
 
     return ok(res, { asset_id: assetId, r2_key: r2Key, bucket: config.R2_BUCKET, parts }, 201);
@@ -857,7 +944,10 @@ router.get(
   asyncHandler(async (req, res) => {
     const data = await RenderJobQueue.getJobWithScenes(req.params.id);
     if (!data) return fail(res, 'NOT_FOUND', 'Job not found', 404);
-    if (Number(data.job.user_id) !== Number(req.user.id) && req.user.role === 'user') {
+    // SECURITY: only the owner — or a staff admin/root signed in with a
+    // customer access token — may view a job. Any other role value must not
+    // silently bypass ownership (previously every non-'user' role did).
+    if (Number(data.job.user_id) !== Number(req.user.id) && !['admin', 'root'].includes(req.user.role)) {
       return fail(res, 'FORBIDDEN', 'Job belongs to another account', 403);
     }
     return ok(res, data);
@@ -866,11 +956,12 @@ router.get(
 
 router.get(
   '/jobs/:id/events',
+  allowQueryToken,
   requireAuth,
   asyncHandler(async (req, res) => {
     const data = await RenderJobQueue.getJobWithScenes(req.params.id);
     if (!data) return fail(res, 'NOT_FOUND', 'Job not found', 404);
-    if (Number(data.job.user_id) !== Number(req.user.id) && req.user.role === 'user') {
+    if (Number(data.job.user_id) !== Number(req.user.id) && !['admin', 'root'].includes(req.user.role)) {
       return fail(res, 'FORBIDDEN', 'Job belongs to another account', 403);
     }
 

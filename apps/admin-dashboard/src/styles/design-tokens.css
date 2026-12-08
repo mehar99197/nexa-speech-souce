@@ -1,0 +1,624 @@
+/**
+ * NexaSpeech Design Tokens — canonical copy.
+ *
+ * One product, three apps: this file is IDENTICAL in
+ * apps/studio, apps/public-web and apps/admin-dashboard.
+ * It is the single source of truth for colour, type, spacing,
+ * radius, focus and motion until the Frontend Dev Expert extracts
+ * it into packages/ as a shared theme package (see
+ * docs/design-system.md — do NOT drift the three copies apart
+ * without updating all three).
+ *
+ * Theming (per .claude/CLAUDE.md §3):
+ * - `<meta name="color-scheme" content="light dark">` in every HTML shell.
+ * - `color-scheme: light dark` on :root, plus explicit
+ *   `data-theme="light" | "dark"` overrides set by useTheme()
+ *   (localStorage `nexaspeech-theme`, default = system).
+ * - `@media (prefers-color-scheme: dark)` is the fallback when no
+ *   explicit theme is stored.
+ *
+ * Contrast targets (WCAG 2.2 AA):
+ * - Body text ≥ 7:1 on its surface; muted text ≥ 4.5:1.
+ * - Accent/success/danger/warn *text* tokens are darker in light
+ *   mode than the raw palette swatches (sky-300 on white is 1.9:1
+ *   and is never used for text).
+ * - Focus indicator ≥ 3:1 against adjacent colours.
+ */
+
+:root,
+:root[data-theme='light'] {
+  color-scheme: light;
+
+  --nx-font-sans: Inter, ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --nx-font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  /* Surfaces */
+  --nx-bg: #f8fafc;
+  --nx-panel: #ffffff;
+  --nx-panel-2: #f1f5f9;
+  --nx-bg-deep: #ffffff;
+  --nx-hover: #e2e8f0;
+  --nx-border: #e2e8f0;
+  --nx-border-strong: #cbd5e1;
+
+  /* Text */
+  --nx-text: #0f172a;
+  --nx-text-2: #334155;
+  --nx-muted: #475569;
+
+  /* Brand (sky) — button fills are identical in both themes so the
+     brand reads the same everywhere; white on sky-600 is 4.6:1. */
+  --nx-accent: #0284c7;
+  --nx-accent-hover: #0369a1;
+  --nx-accent-text: #0369a1;
+  --nx-accent-soft: #e0f2fe;
+  --nx-accent-border: #7dd3fc;
+  --nx-accent-on: #ffffff;
+
+  /* Status — text variants are darkened for light mode. */
+  --nx-success: #15803d;
+  --nx-success-hover: #166534;
+  --nx-success-text: #15803d;
+  --nx-success-soft: #dcfce7;
+  --nx-success-border: #86efac;
+  --nx-danger: #dc2626;
+  --nx-danger-hover: #b91c1c;
+  --nx-danger-text: #b91c1c;
+  --nx-danger-soft: #fee2e2;
+  --nx-danger-border: #fca5a5;
+  --nx-warn: #d97706;
+  --nx-warn-hover: #b45309;
+  --nx-warn-text: #92400e;
+  --nx-warn-soft: #fef3c7;
+  --nx-warn-border: #fcd34d;
+  --nx-violet: #7c3aed;
+  --nx-violet-hover: #6d28d9;
+  --nx-violet-text: #6d28d9;
+
+  --nx-focus: #0369a1;
+  --nx-shadow: 0 1px 3px rgb(15 23 42 / 0.08), 0 4px 12px rgb(15 23 42 / 0.06);
+
+  --nx-radius-sm: 0.5rem;
+  --nx-radius-md: 0.75rem;
+  --nx-radius-lg: 1rem;
+  --nx-radius-xl: 1.25rem;
+
+  --nx-stage-bg: linear-gradient(135deg, #e0f2fe 0%, #f1f5f9 55%, #dbeafe 100%);
+
+  /* Backwards-compatible aliases for the pre-token variable names. */
+  --surface-bg: var(--nx-bg);
+  --panel-bg: var(--nx-panel);
+  --text-primary: var(--nx-text);
+  --accent-color: var(--nx-accent);
+  --bg: var(--nx-bg);
+  --fg: var(--nx-text);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) {
+    color-scheme: dark;
+
+    --nx-bg: #050811;
+    --nx-panel: #0f172a;
+    --nx-panel-2: #1e293b;
+    --nx-bg-deep: #020617;
+    --nx-hover: #1e293b;
+    --nx-border: #1e293b;
+    --nx-border-strong: #334155;
+
+    --nx-text: #f1f5f9;
+    --nx-text-2: #cbd5e1;
+    --nx-muted: #94a3b8;
+
+    --nx-accent: #0284c7;
+    --nx-accent-hover: #0ea5e9;
+    --nx-accent-text: #7dd3fc;
+    --nx-accent-soft: #082f49;
+    --nx-accent-border: #075985;
+
+    --nx-success: #16a34a;
+    --nx-success-hover: #22c55e;
+    --nx-success-text: #4ade80;
+    --nx-success-soft: #052e16;
+    --nx-success-border: #166534;
+    --nx-danger: #dc2626;
+    --nx-danger-hover: #ef4444;
+    --nx-danger-text: #fca5a5;
+    --nx-danger-soft: #450a0a;
+    --nx-danger-border: #7f1d1d;
+    --nx-warn: #d97706;
+    --nx-warn-hover: #f59e0b;
+    --nx-warn-text: #fcd34d;
+    --nx-warn-soft: #451a03;
+    --nx-warn-border: #78350f;
+    --nx-violet: #8b5cf6;
+    --nx-violet-hover: #a78bfa;
+
+    --nx-focus: #38bdf8;
+    --nx-shadow: 0 1px 3px rgb(0 0 0 / 0.5), 0 4px 12px rgb(0 0 0 / 0.4);
+
+    --nx-stage-bg: linear-gradient(135deg, #020617 0%, #0f172a 55%, #082f49 100%);
+  }
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+
+  --nx-bg: #050811;
+  --nx-panel: #0f172a;
+  --nx-panel-2: #1e293b;
+  --nx-bg-deep: #020617;
+  --nx-hover: #1e293b;
+  --nx-border: #1e293b;
+  --nx-border-strong: #334155;
+
+  --nx-text: #f1f5f9;
+  --nx-text-2: #cbd5e1;
+  --nx-muted: #94a3b8;
+
+  --nx-accent: #0284c7;
+  --nx-accent-hover: #0ea5e9;
+  --nx-accent-text: #7dd3fc;
+  --nx-accent-soft: #082f49;
+  --nx-accent-border: #075985;
+
+  --nx-success: #16a34a;
+  --nx-success-hover: #22c55e;
+  --nx-success-text: #4ade80;
+  --nx-success-soft: #052e16;
+  --nx-success-border: #166534;
+  --nx-danger: #dc2626;
+  --nx-danger-hover: #ef4444;
+  --nx-danger-text: #fca5a5;
+  --nx-danger-soft: #450a0a;
+  --nx-danger-border: #7f1d1d;
+  --nx-warn: #d97706;
+  --nx-warn-hover: #f59e0b;
+  --nx-warn-text: #fcd34d;
+  --nx-warn-soft: #451a03;
+  --nx-warn-border: #78350f;
+  --nx-violet: #8b5cf6;
+  --nx-violet-hover: #a78bfa;
+  --nx-violet-text: #c4b5fd;
+
+  --nx-focus: #38bdf8;
+  --nx-shadow: 0 1px 3px rgb(0 0 0 / 0.5), 0 4px 12px rgb(0 0 0 / 0.4);
+
+  --nx-stage-bg: linear-gradient(135deg, #020617 0%, #0f172a 55%, #082f49 100%);
+}
+
+/* ------------------------------------------------------------------ */
+/* Base                                                                */
+/* ------------------------------------------------------------------ */
+
+body {
+  background-color: var(--nx-bg);
+  color: var(--nx-text);
+  font-family: var(--nx-font-sans);
+}
+
+::selection {
+  background: var(--nx-accent-soft);
+  color: var(--nx-text);
+}
+
+audio {
+  width: 100%;
+}
+
+/* Visible keyboard focus everywhere — 2px ring, 3:1+ contrast. */
+:focus-visible {
+  outline: 2px solid var(--nx-focus);
+  outline-offset: 2px;
+  border-radius: 2px;
+}
+
+/* Native controls follow the theme. */
+input,
+select,
+textarea,
+button {
+  accent-color: var(--nx-accent);
+}
+
+/* Range sliders (scrubbers, voice-model params): visible track + thumb
+   in both themes, keyboard-operable by default. */
+input[type='range'] {
+  accent-color: var(--nx-accent);
+  height: 1.5rem;
+  cursor: pointer;
+}
+input[type='range']::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 9999px;
+  background: var(--nx-border-strong);
+}
+input[type='range']::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  margin-top: -6px;
+  height: 16px;
+  width: 16px;
+  border-radius: 9999px;
+  background: var(--nx-accent);
+  border: 2px solid var(--nx-panel);
+  box-shadow: var(--nx-shadow);
+}
+input[type='range']::-moz-range-track {
+  height: 4px;
+  border-radius: 9999px;
+  background: var(--nx-border-strong);
+}
+input[type='range']::-moz-range-thumb {
+  height: 16px;
+  width: 16px;
+  border-radius: 9999px;
+  background: var(--nx-accent);
+  border: 2px solid var(--nx-panel);
+}
+
+/* ------------------------------------------------------------------ */
+/* Shared component classes                                            */
+/* ------------------------------------------------------------------ */
+
+/* Skip link: first tab stop, visible on focus only. */
+.nx-skip-link {
+  position: absolute;
+  left: 0.75rem;
+  top: -4rem;
+  z-index: 100;
+  border-radius: var(--nx-radius-sm);
+  background: var(--nx-accent);
+  color: var(--nx-accent-on);
+  padding: 0.5rem 0.875rem;
+  font-size: 0.8125rem;
+  font-weight: 700;
+  text-decoration: none;
+  transition: top 0.15s ease;
+}
+.nx-skip-link:focus-visible {
+  top: 0.75rem;
+  outline-color: var(--nx-accent-on);
+}
+
+.nx-visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* App shell */
+.nx-app {
+  min-height: 100vh;
+  background-color: var(--nx-bg);
+  color: var(--nx-text);
+}
+.nx-header {
+  border-bottom: 1px solid var(--nx-border);
+  background-color: var(--nx-panel);
+}
+.nx-nav {
+  border-bottom: 1px solid var(--nx-border);
+  background-color: var(--nx-panel);
+}
+.nx-main {
+  margin-inline: auto;
+  width: 100%;
+}
+
+/* Panels & cards */
+.nx-panel {
+  border: 1px solid var(--nx-border-strong);
+  border-radius: var(--nx-radius-lg);
+  background-color: var(--nx-panel);
+  box-shadow: var(--nx-shadow);
+}
+.nx-panel-inset {
+  border: 1px solid var(--nx-border);
+  border-radius: var(--nx-radius-md);
+  background-color: var(--nx-bg-deep);
+}
+.nx-panel-2 {
+  border: 1px solid var(--nx-border);
+  border-radius: var(--nx-radius-md);
+  background-color: var(--nx-panel-2);
+}
+
+/* Form fields */
+.nx-field {
+  width: 100%;
+  border: 1px solid var(--nx-border-strong);
+  border-radius: var(--nx-radius-sm);
+  background-color: var(--nx-bg-deep);
+  color: var(--nx-text);
+  padding: 0.5rem 0.75rem;
+  font-size: 0.875rem;
+  line-height: 1.4;
+}
+.nx-field::placeholder {
+  color: var(--nx-muted);
+  opacity: 1;
+}
+.nx-field:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+.nx-field[aria-invalid='true'] {
+  border-color: var(--nx-danger);
+}
+.nx-field-label {
+  display: block;
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--nx-muted);
+  margin-bottom: 0.25rem;
+}
+
+/* Buttons — white label on saturated fills stays AA in both themes. */
+.nx-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.375rem;
+  border-radius: var(--nx-radius-sm);
+  border: 1px solid transparent;
+  padding: 0.5rem 1rem;
+  font-size: 0.8125rem;
+  font-weight: 700;
+  line-height: 1.25;
+  cursor: pointer;
+  text-decoration: none;
+  white-space: nowrap;
+}
+.nx-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.nx-btn-primary {
+  background-color: var(--nx-accent);
+  color: var(--nx-accent-on);
+}
+.nx-btn-primary:hover:not(:disabled) {
+  background-color: var(--nx-accent-hover);
+}
+.nx-btn-success {
+  background-color: var(--nx-success);
+  color: #ffffff;
+}
+.nx-btn-success:hover:not(:disabled) {
+  background-color: var(--nx-success-hover);
+}
+.nx-btn-danger {
+  background-color: var(--nx-danger);
+  color: #ffffff;
+}
+.nx-btn-danger:hover:not(:disabled) {
+  background-color: var(--nx-danger-hover);
+}
+.nx-btn-warn {
+  background-color: var(--nx-warn);
+  color: #ffffff;
+}
+.nx-btn-warn:hover:not(:disabled) {
+  background-color: var(--nx-warn-hover);
+}
+.nx-btn-violet {
+  background-color: var(--nx-violet);
+  color: #ffffff;
+}
+.nx-btn-violet:hover:not(:disabled) {
+  background-color: var(--nx-violet-hover);
+}
+.nx-btn-ghost {
+  background-color: var(--nx-panel-2);
+  color: var(--nx-text-2);
+  border-color: var(--nx-border-strong);
+}
+.nx-btn-ghost:hover:not(:disabled) {
+  background-color: var(--nx-hover);
+}
+.nx-btn-subtle {
+  background: transparent;
+  color: var(--nx-accent-text);
+  border-color: transparent;
+  padding-inline: 0.5rem;
+}
+.nx-btn-subtle:hover:not(:disabled) {
+  background-color: var(--nx-accent-soft);
+}
+
+/* Tab-style nav buttons (Studio modules, admin sections). */
+.nx-tab {
+  border-radius: var(--nx-radius-sm);
+  padding: 0.375rem 0.75rem;
+  font-size: 0.75rem;
+  font-weight: 600;
+  cursor: pointer;
+  background-color: var(--nx-panel-2);
+  color: var(--nx-text-2);
+  border: 1px solid transparent;
+}
+.nx-tab:hover {
+  background-color: var(--nx-hover);
+}
+.nx-tab[aria-selected='true'],
+.nx-tab[aria-current='page'] {
+  background-color: var(--nx-accent);
+  color: var(--nx-accent-on);
+}
+
+/* Badges & pills */
+.nx-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  border-radius: 9999px;
+  border: 1px solid var(--nx-border-strong);
+  background-color: var(--nx-panel-2);
+  color: var(--nx-text-2);
+  padding: 0.125rem 0.625rem;
+  font-size: 0.6875rem;
+  font-weight: 600;
+  line-height: 1.5;
+}
+.nx-badge-accent {
+  background-color: var(--nx-accent-soft);
+  border-color: var(--nx-accent-border);
+  color: var(--nx-accent-text);
+}
+.nx-badge-success {
+  background-color: var(--nx-success-soft);
+  border-color: var(--nx-success-border);
+  color: var(--nx-success-text);
+}
+.nx-badge-danger {
+  background-color: var(--nx-danger-soft);
+  border-color: var(--nx-danger-border);
+  color: var(--nx-danger-text);
+}
+.nx-badge-warn {
+  background-color: var(--nx-warn-soft);
+  border-color: var(--nx-warn-border);
+  color: var(--nx-warn-text);
+}
+
+/* Alerts (role="alert" / role="status") */
+.nx-alert {
+  border-radius: var(--nx-radius-md);
+  border: 1px solid var(--nx-border-strong);
+  background-color: var(--nx-panel-2);
+  color: var(--nx-text-2);
+  padding: 0.75rem 0.875rem;
+  font-size: 0.8125rem;
+  line-height: 1.5;
+}
+.nx-alert-error {
+  border-color: var(--nx-danger-border);
+  background-color: var(--nx-danger-soft);
+  color: var(--nx-danger-text);
+}
+.nx-alert-success {
+  border-color: var(--nx-success-border);
+  background-color: var(--nx-success-soft);
+  color: var(--nx-success-text);
+}
+.nx-alert-warn {
+  border-color: var(--nx-warn-border);
+  background-color: var(--nx-warn-soft);
+  color: var(--nx-warn-text);
+}
+.nx-alert-info {
+  border-color: var(--nx-accent-border);
+  background-color: var(--nx-accent-soft);
+  color: var(--nx-accent-text);
+}
+
+/* Empty state — used by every major panel when its list is empty. */
+.nx-empty {
+  border: 1px dashed var(--nx-border-strong);
+  border-radius: var(--nx-radius-md);
+  background-color: var(--nx-panel-2);
+  color: var(--nx-muted);
+  padding: 1.25rem 1rem;
+  text-align: center;
+  font-size: 0.8125rem;
+  line-height: 1.6;
+}
+.nx-empty strong {
+  display: block;
+  color: var(--nx-text);
+  font-size: 0.875rem;
+  margin-bottom: 0.25rem;
+}
+
+/* Loading */
+.nx-spinner {
+  display: inline-block;
+  width: 1rem;
+  height: 1rem;
+  flex: none;
+  border-radius: 9999px;
+  border: 2px solid var(--nx-border-strong);
+  border-top-color: var(--nx-accent);
+  animation: nx-spin 0.8s linear infinite;
+  vertical-align: -2px;
+}
+@keyframes nx-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+.nx-skeleton {
+  border-radius: var(--nx-radius-sm);
+  background-color: var(--nx-panel-2);
+  position: relative;
+  overflow: hidden;
+}
+.nx-skeleton::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(90deg, transparent, var(--nx-hover), transparent);
+  animation: nx-shimmer 1.4s infinite;
+}
+@keyframes nx-shimmer {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(100%);
+  }
+}
+
+/* Determinate progress (render jobs, uploads). */
+.nx-progress {
+  height: 0.5rem;
+  border-radius: 9999px;
+  background-color: var(--nx-panel-2);
+  border: 1px solid var(--nx-border);
+  overflow: hidden;
+}
+.nx-progress > span {
+  display: block;
+  height: 100%;
+  background-color: var(--nx-accent);
+  border-radius: 9999px;
+  transition: width 0.3s ease;
+}
+
+/* Studio 4K stage: keeps the preview readable in both themes. */
+.nx-stage {
+  background: var(--nx-stage-bg);
+}
+
+/* Sticky preview column on desktop studio layout. */
+@media (min-width: 1024px) {
+  .nx-sticky-preview {
+    position: sticky;
+    top: 1rem;
+    align-self: start;
+  }
+}
+
+/* Respect reduced motion for spinners, shimmer and progress. */
+@media (prefers-reduced-motion: reduce) {
+  .nx-spinner,
+  .nx-skeleton::after {
+    animation: none;
+  }
+  .nx-progress > span {
+    transition: none;
+  }
+  .nx-skip-link {
+    transition: none;
+  }
+  html {
+    scroll-behavior: auto;
+  }
+}

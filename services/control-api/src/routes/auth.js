@@ -10,6 +10,7 @@ const { signAccessToken, signAdminToken, signRootToken } = require('../utils/jwt
 const { ok, fail, asyncHandler } = require('../utils/respond');
 const { requireAuth, optionalAuth } = require('../middleware/auth');
 const { isRootUser } = require('../middleware/adminAuth');
+const { loginLimiter, registerLimiter } = require('../middleware/rateLimits');
 
 const registerSchema = z.object({
   email: z.string().email().max(190),
@@ -24,6 +25,7 @@ const loginSchema = z.object({
 
 router.post(
   '/register',
+  registerLimiter,
   asyncHandler(async (req, res) => {
     const parsed = registerSchema.safeParse(req.body);
     if (!parsed.success) return fail(res, 'VALIDATION_ERROR', parsed.error.issues[0].message, 400);
@@ -40,6 +42,7 @@ router.post(
 
 router.post(
   '/login',
+  loginLimiter,
   asyncHandler(async (req, res) => {
     const parsed = loginSchema.safeParse(req.body);
     if (!parsed.success) return fail(res, 'VALIDATION_ERROR', 'Email and password are required', 400);
@@ -58,6 +61,7 @@ router.post(
 
 router.post(
   '/admin-login',
+  loginLimiter,
   asyncHandler(async (req, res) => {
     const parsed = loginSchema.safeParse(req.body);
     if (!parsed.success) return fail(res, 'VALIDATION_ERROR', 'Email and password are required', 400);

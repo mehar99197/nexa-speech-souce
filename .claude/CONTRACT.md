@@ -22,20 +22,30 @@ Documented Envelope Exceptions:
 ## 3. Core Endpoint Contract
 - `GET /api/health` -> `{ status: "up", dbDriver, poolLimit: 8, uvThreadpoolSize: "2", billing: "disabled" | "mock" | "live" }`
 - `POST /api/auth/register`, `POST /api/auth/login`, `GET /api/auth/me`, `POST /api/auth/onboarding/skip`
-- `POST /api/device/code`, `POST /api/device/approve`, `POST /api/device/poll`, `GET /api/device/handoff`
-- `POST /api/license/token`, `POST /api/license/heartbeat` -> mints 15m `EdDSA` token (`iss: "nexaspeech-control"`, `product: "nexaspeech"`)
+- `POST /api/device/code`, `POST /api/device/approve`, `POST /api/device/poll`, `GET /api/device/list`, `DELETE /api/device/:id`
+- `POST /api/license/heartbeat` -> mints 15m `EdDSA` token (`iss: "nexaspeech-control"`, `product: "nexaspeech"`)
 - `POST /api/v1/media/presign-multipart`, `POST /api/v1/media/ephemeral-ref`
 - `POST /api/v1/text_draft.create`, `POST /api/v1/text_draft.save` (`< 48 KiB` unload beacon compatible, rejects `blob:` URLs), `POST /api/v1/text_draft.generate` (`Idempotency-Key` required/supported, `retries: 0`)
 - `GET /api/v1/avatars`, `POST /api/v1/avatars/twins`, `POST /api/v1/avatars/:id/consent` (enforces `422 CONSENT_REQUIRED` on render until `status === 'approved'`)
 - `GET /api/v1/models`, `POST /api/v1/tts/synthesize`, `POST /api/v1/tts/dialogue`, `POST /api/v1/voices/clone`, `POST /api/v1/voices/:id/remix`
 - `POST /api/v1/video_translate/create`, `POST /api/v1/video_translate/:id/proofread`, `POST /api/v1/video_translate/:id/generate`
-- `POST /api/v1/video_agent/plan`, `POST /api/v1/video_agent/:id/edit_scene`
+- `POST /api/v1/video_agent/plan`
 - `POST /api/v1/audiobooks/projects` (`auto_assign_voices` + ACX mastering)
 - `POST /api/v1/scribe/transcribe` (`keyterms`, diarization, PII `entity_redaction`)
 - `POST /api/v1/music/generate` (`composition_plan`, `sign_with_c2pa`)
 - `POST /api/v1/flows/execute`, `POST /api/v1/agents/workflows` (`nodes` + `edges`, channels: `web`, `widget`, `livekit`, `sip_uri`, `whatsapp_cloud` — **no Twilio**), `POST /api/v1/agents/:id/evaluate`
 - `GET /api/v1/jobs/:id`, `GET /api/v1/jobs/:id/events` (SSE), `POST /api/v1/jobs/:id/resume`, `POST /api/v1/jobs/:id/refund`
-- `POST /api/worker/leases/claim`, `POST /api/worker/leases/:id/checkpoint`, `POST /api/worker/leases/:id/complete`, `POST /api/worker/leases/:id/fail`
+- `POST /api/worker/leases/claim`, `POST /api/worker/leases/:id/checkpoint`, `POST /api/worker/leases/:id/fail`
 - `GET/POST/PATCH/DELETE /api/root/ai-providers`, `POST /api/root/ai-providers/reorder`, `POST /api/root/ai-providers/:id/test`, `GET/POST /api/root/ai-usage/quotas`
-- `GET/POST /api/admin/consents/:id/{approve,reject}`, `GET/POST /api/admin/jobs/:id/{cancel,refund}`, `GET/POST /api/admin/releases`, `GET/POST /api/admin/ads`, `GET /api/admin/users`, `GET /api/admin/audit-logs`
+- `GET /api/admin/consents`, `POST /api/admin/consents/:avatarId/{approve,reject}`, `GET /api/admin/jobs`, `POST /api/admin/jobs/:id/refund`, `GET/POST /api/admin/releases`, `GET/POST /api/admin/ads`, `GET /api/admin/users`, `GET /api/admin/audit-logs`
 - `GET /api/billing/plans`, `POST /api/billing/checkout`, `POST /api/webhooks/stripe` (Stage 3)
+
+### 3.1 Specified but not yet implemented (as of Milestone 1.1 audit, 2026-12-09)
+
+These endpoints appear in earlier plans but have no route in `services/control-api`. They stay in the contract as intent; implement them before advertising them to Studio clients:
+
+- `POST /api/license/token` — license minting currently happens only inside `POST /api/device/poll` (first pairing) and `POST /api/license/heartbeat` (renewal). No standalone mint endpoint exists.
+- `GET /api/device/handoff` — there is no handoff endpoint; the `nexaspeech://app-handoff/callback` deep-link URI is returned in the `POST /api/device/approve` and `POST /api/device/poll` responses instead.
+- `POST /api/v1/video_agent/:id/edit_scene` — only `POST /api/v1/video_agent/plan` exists; per-scene `edit_plan` re-execution is not yet wired.
+- `POST /api/worker/leases/:id/complete` — only `claim` / `checkpoint` / `fail` exist. Job completion is driven by the final scene `checkpoint` (`RenderJobQueue.checkpointScene` marks the job `completed` when all scenes are done), so a separate `complete` call is redundant unless the worker contract explicitly wants one.
+- `POST /api/admin/jobs/:id/cancel` — only `POST /api/admin/jobs/:id/refund` exists; there is no admin cancel path (cancelling a queued job is currently done by refunding its holds).

@@ -99,7 +99,10 @@ function buildConfig(env = process.env) {
     AI_PROVIDER_ENCRYPTION_KEY: env.AI_PROVIDER_ENCRYPTION_KEY || secretBoxKey,
     WORKER_HMAC_SECRET: workerHmacSecret,
 
-    ACCESS_TOKEN_TTL: env.ACCESS_TOKEN_TTL || '1h',
+    // CONTRACT.md: customer access tokens are 15m. (A refresh-cookie flow is
+    // still missing — see SECURITY-REVIEW.md — so this shortens sessions
+    // until refresh lands; do not silently lengthen it again.)
+    ACCESS_TOKEN_TTL: env.ACCESS_TOKEN_TTL || '15m',
     ROOT_ADMIN_EMAIL: String(env.ROOT_ADMIN_EMAIL || 'root@nexaspeech.local').toLowerCase(),
     ADMIN_ALLOWED_IPS: csv(env.ADMIN_ALLOWED_IPS, hardened ? [] : ['*']),
     ROOT_ALLOWED_IPS: csv(env.ROOT_ALLOWED_IPS, []),

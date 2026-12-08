@@ -87,8 +87,11 @@ export const ALL_HYPERFRAMES_TEMPLATES: HyperframesTemplate[] = [
 ];
 
 export function findHyperframesTemplate(templateId: string): HyperframesTemplate {
-  return (
-    ALL_HYPERFRAMES_TEMPLATES.find((t) => t.id === templateId) ||
-    CAPTION_TEMPLATES[0]
-  );
+  // O(1) Map lookup: the old linear scan over all 144 templates ran on every
+  // layer of every frame (60x/sec), i.e. ~8,600 comparisons/sec per layer.
+  return TEMPLATE_BY_ID.get(templateId) || CAPTION_TEMPLATES[0];
 }
+
+const TEMPLATE_BY_ID: Map<string, HyperframesTemplate> = new Map(
+  ALL_HYPERFRAMES_TEMPLATES.map((t) => [t.id, t]),
+);

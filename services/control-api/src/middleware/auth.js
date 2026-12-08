@@ -19,7 +19,15 @@ function extractBearer(req) {
  */
 async function requireAuth(req, res, next) {
   try {
-    const token = extractBearer(req) || (typeof req.query?.token === 'string' ? req.query.token : null);
+    // SECURITY: bearer tokens are accepted via the Authorization header.
+    // A `?token=` query fallback is honored ONLY on routes that explicitly
+    // opt in via `allowQueryToken` (the SSE `GET /jobs/:id/events` stream,
+    // where browser EventSource cannot set headers). Credentials in URLs
+    // leak into access logs, history, and Referer headers, so every other
+    // route rejects query-string tokens.
+    const token =
+      extractBearer(req) ||
+      (req.allowQueryToken && typeof req.query?.token === 'string' ? req.query.token : null);
     if (!token) {
       return fail(res, 'UNAUTHORIZED', 'Authentication required', 401);
     }
@@ -82,4 +90,14 @@ async function optionalAuth(req, res, next) {
   return requireAuth(req, res, next);
 }
 
-module.exports = { extractBearer, requireAuth, optionalAuth };
+/**
+ * Opt-in for the SSE events stream only: browser `EventSource` cannot set
+ * an `Authorization` header, so `GET /api/v1/jobs/:id/events` accepts a
+ * `?token=` query parameter. No other route honors query-string tokens.
+ */
+function allowQueryToken(req, _res, next) {
+  req.allowQueryToken = true;
+  return next();
+}
+
+module.exports = { extractBearer, requireAuth, optionalAuth, allowQueryToken };

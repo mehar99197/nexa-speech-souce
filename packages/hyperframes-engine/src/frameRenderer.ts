@@ -1,4 +1,10 @@
 import { findHyperframesTemplate, type HyperframesTemplate } from './templates.js';
+import { getTimelineIndex, findActiveWordIndex, findLastStartedIndex } from './timelineIndex.js';
+import {
+  LruCache,
+  DEFAULT_FRAME_CACHE_MAX_BYTES,
+  DEFAULT_FRAME_CACHE_MAX_ENTRIES,
+} from './frameCache.js';
 
 export interface TimedWord {
   word: string;
@@ -51,10 +57,58 @@ function escapeXml(raw: string): string {
     .replace(/'/g, '&apos;');
 }
 
+// ---------------------------------------------------------------------------
+// Seek memoisation
+//
+// Headless export and scrubbing re-request the same frames repeatedly
+// (preview loop, re-renders, export retries). A bounded LRU (128 frames /
+// 64 MiB of retained state) makes repeat seeks O(1) instead of recomputing
+// the whole layer state, while the caps keep a long export from growing
+// memory without bound. Returned states are treated as immutable —
+// `renderFrameToSvg` never mutates them, and the SVG cache below keys off
+// state identity, so callers must not mutate a returned state.
+// ---------------------------------------------------------------------------
+
+const seekCache = new LruCache<ComputedFrameState>({
+  maxEntries: DEFAULT_FRAME_CACHE_MAX_ENTRIES,
+  maxBytes: DEFAULT_FRAME_CACHE_MAX_BYTES,
+  byteSize: (state) =>
+    JSON.stringify(state).length * 2, // UTF-16 estimate; only used for cap accounting
+});
+
+/** Monotonic ids for word arrays, so cache keys stay O(1) to build. */
+const wordsIds = new WeakMap<TimedWord[], number>();
+let nextWordsId = 1;
+
+function wordsId(words: TimedWord[]): number {
+  let id = wordsIds.get(words);
+  if (id === undefined) {
+    id = nextWordsId;
+    nextWordsId += 1;
+    wordsIds.set(words, id);
+  }
+  return id;
+}
+
+/** Clears the seek-state cache (e.g. after a script edit that reuses arrays). */
+export function clearSeekCache(): void {
+  seekCache.clear();
+}
+
+export function seekCacheStats(): { entries: number; bytesUsed: number } {
+  return { entries: seekCache.size, bytesUsed: seekCache.bytesUsed };
+}
+
 /**
  * Deterministically computes the exact visual state for `frameIdx` at `fps`
  * (e.g. 60fps), guaranteeing bit-consistent overlays between live Studio preview
  * and headless/FFmpeg 4K frame export.
+ *
+ * Performance: word lookup is O(log n) via the cached timeline index
+ * (binary search over start times) instead of the previous O(n) scan per
+ * frame, template lookup is O(1), and repeat seeks hit the bounded LRU.
+ * Per-frame allocation is limited to the visible word window (default 5
+ * words per layer) — the full word list is never copied or scanned.
  */
 export function seekToFrame(params: {
   frameIdx: number;
@@ -64,21 +118,24 @@ export function seekToFrame(params: {
 }): ComputedFrameState {
   const safeFps = params.fps > 0 ? params.fps : 60;
   const safeFrame = Math.max(0, Math.floor(params.frameIdx));
-  const timeMs = (safeFrame / safeFps) * 1000;
 
-  const activeWordIdx = params.words.findIndex(
-    (w) => timeMs >= w.start_ms && timeMs <= w.end_ms
-  );
+  const cacheKey = `${safeFps}:${safeFrame}:w${wordsId(params.words)}:${JSON.stringify(params.layers)}`;
+  const cached = seekCache.get(cacheKey);
+  if (cached) return cached;
+
+  const timeMs = (safeFrame / safeFps) * 1000;
+  const index = getTimelineIndex(params.words);
+  const activeWordIdx = findActiveWordIndex(index, timeMs);
+  // Fallback mirrors the old reduce: the last word that has started, or 0
+  // when nothing has started yet.
   const fallbackIdx =
-    activeWordIdx >= 0
-      ? activeWordIdx
-      : params.words.reduce((acc, w, idx) => (timeMs >= w.start_ms ? idx : acc), 0);
+    activeWordIdx >= 0 ? activeWordIdx : Math.max(0, findLastStartedIndex(index, timeMs));
 
   const activeLayerStates = params.layers.map((layer) => {
     const template = findHyperframesTemplate(layer.template_id);
     const windowSize = Math.max(2, Number(layer.props?.windowSize) || 5);
     const chunkStart = Math.floor(Math.max(0, fallbackIdx) / windowSize) * windowSize;
-    const chunkWords = params.words.slice(chunkStart, chunkStart + windowSize);
+    const chunkWords = index.words.slice(chunkStart, chunkStart + windowSize);
 
     const visibleWords: ComputedWordRender[] = chunkWords.map((w) => {
       const isActive = timeMs >= w.start_ms && timeMs <= w.end_ms;
@@ -115,23 +172,49 @@ export function seekToFrame(params: {
     };
   });
 
-  return {
+  const state: ComputedFrameState = {
     frameIdx: safeFrame,
     fps: safeFps,
     timeMs: Number(timeMs.toFixed(3)),
     activeLayerStates,
   };
+  seekCache.set(cacheKey, state);
+  return state;
 }
+
+// SVG strings are memoised per state object (WeakMap: entries die with the
+// state, and seek states themselves live in the bounded LRU above).
+const svgCache = new WeakMap<ComputedFrameState, Map<string, string>>();
 
 /**
  * Renders a `ComputedFrameState` into a standalone transparent SVG string ready
  * for Canvas 2D `drawImage` or FFmpeg RGBA overlay piping at up to 4K (`3840x2160`).
+ *
+ * The string is built once per (state, resolution) and then reused — export
+ * loops that rasterise the same frame at several resolutions, or re-request
+ * a frame, do not rebuild the markup.
  */
 export function renderFrameToSvg(
   state: ComputedFrameState,
   width = 1920,
   height = 1080
 ): string {
+  const dimKey = `${width}x${height}`;
+  let byDims = svgCache.get(state);
+  if (byDims) {
+    const hit = byDims.get(dimKey);
+    if (hit !== undefined) return hit;
+  } else {
+    byDims = new Map();
+    svgCache.set(state, byDims);
+  }
+
+  const svg = buildFrameSvg(state, width, height);
+  byDims.set(dimKey, svg);
+  return svg;
+}
+
+function buildFrameSvg(state: ComputedFrameState, width: number, height: number): string {
   const scaleFactor = width / 1920;
   const elements: string[] = [];
 

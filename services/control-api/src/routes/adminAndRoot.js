@@ -72,6 +72,19 @@ adminRouter.get(
 adminRouter.post(
   '/consents/:avatarId/approve',
   asyncHandler(async (req, res) => {
+    // SECURITY: approval requires an actual submitted consent verification in
+    // `pending_review`. Previously an admin could approve a twin that never
+    // submitted a consent video at all, silently voiding the consent gate.
+    const verification = await db.queryOne(
+      "SELECT id, status FROM consent_verifications WHERE avatar_id = ?",
+      [req.params.avatarId]
+    );
+    if (!verification) {
+      return fail(res, 'CONSENT_NOT_SUBMITTED', 'No AI consent video has been submitted for this avatar twin', 422);
+    }
+    if (verification.status !== 'pending_review') {
+      return fail(res, 'CONSENT_ALREADY_REVIEWED', `Consent verification is already ${verification.status}`, 409);
+    }
     const now = new Date().toISOString();
     const reason = String(req.body?.reason || 'Verified spoken phrase & identity match').slice(0, 400);
     const upd = await db.execute(
@@ -112,6 +125,26 @@ adminRouter.get(
   asyncHandler(async (req, res) => {
     const jobs = await db.query('SELECT * FROM render_jobs ORDER BY created_at DESC LIMIT 100');
     return ok(res, { jobs });
+  })
+);
+
+adminRouter.post(
+  '/jobs/:id/cancel',
+  asyncHandler(async (req, res) => {
+    try {
+      const outcome = await RenderJobQueue.cancelJob(
+        req.params.id,
+        String(req.body?.reason || 'Cancelled by admin')
+      );
+      if (!outcome) return fail(res, 'NOT_FOUND', 'Job not found', 404);
+      await recordAudit(req, 'job.cancel', 'render_job', req.params.id, outcome);
+      return ok(res, outcome);
+    } catch (err) {
+      if (err.code === 'JOB_ALREADY_COMPLETED') {
+        return fail(res, 'JOB_ALREADY_COMPLETED', err.message, 409);
+      }
+      throw err;
+    }
   })
 );
 
@@ -329,6 +362,16 @@ rootRouter.get(
       limit: Number(req.query?.limit || 100),
     });
     return ok(res, { entries });
+  })
+);
+
+rootRouter.get(
+  '/ai-usage/quotas',
+  asyncHandler(async (req, res) => {
+    const userId = Number(req.query?.userId);
+    if (!userId) return fail(res, 'VALIDATION_ERROR', 'userId query parameter is required', 400);
+    const summary = await UsageLedger.summaryForUser(userId);
+    return ok(res, { summary });
   })
 );
 

@@ -1,6 +1,9 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { HyperframesPlayer, CAPTION_TEMPLATES } from '@nexaspeech/hyperframes-engine';
 import { STAGE3_PLAN_CATALOG } from '@nexaspeech/shared-contract';
+import { useTheme } from './lib/theme';
+import { ThemeToggle } from './components/ThemeToggle';
+import { EmptyState, LoadingState } from './components/StateViews';
 
 async function webApi<T = unknown>(
   path: string,
@@ -22,6 +25,7 @@ async function webApi<T = unknown>(
 type WebView = 'home' | 'showcases' | 'auth' | 'onboarding' | 'activate' | 'portal' | 'pricing';
 
 export function App() {
+  const { mode: themeMode, cycle: cycleTheme } = useTheme();
   const initialView = (): WebView => {
     const p = window.location.pathname;
     if (p.startsWith('/activate')) return 'activate';
@@ -52,6 +56,18 @@ export function App() {
   const [pgAudioUrl, setPgAudioUrl] = useState('');
   const [pgC2pa, setPgC2pa] = useState('');
   const [pgStemStatus, setPgStemStatus] = useState('');
+  const [pgHistory, setPgHistory] = useState<Array<{ text: string; at: string; c2pa: string }>>(() => {
+    try {
+      return JSON.parse(localStorage.getItem('nexaspeech_playground_history') || '[]') as Array<{ text: string; at: string; c2pa: string }>;
+    } catch {
+      return [];
+    }
+  });
+  const [pgBusy, setPgBusy] = useState(false);
+  const [pgError, setPgError] = useState('');
+
+  // Onboarding wizard (1-click skippable on every step)
+  const [onbStep, setOnbStep] = useState(0);
 
   // Auth State
   const [authMode, setAuthMode] = useState<'register' | 'login'>('register');
@@ -63,6 +79,7 @@ export function App() {
   // /activate RFC 8628 Pairing State
   const [userCode, setUserCode] = useState('');
   const [activateMsg, setActivateMsg] = useState('');
+  const [activateOk, setActivateOk] = useState(false);
   const [handoffUri, setHandoffUri] = useState('');
 
   // User Portal State
@@ -97,17 +114,38 @@ export function App() {
   }, [token, hydrateSession]);
 
   const runZeroSignupPlaygroundTts = async () => {
-    const res = await webApi<{
-      audioBase64: string;
-      mimeType: string;
-      c2paManifest?: { asset_sha256: string };
-    }>('/api/v1/playground/tts', '', {
-      method: 'POST',
-      body: { text: pgText, voice_id: 'voice_aria_v4' },
-    });
-    if (res.ok && res.data) {
-      setPgAudioUrl(`data:${res.data.mimeType};base64,${res.data.audioBase64}`);
-      setPgC2pa(res.data.c2paManifest?.asset_sha256 || '');
+    setPgBusy(true);
+    setPgError('');
+    setPgAudioUrl('');
+    try {
+      const res = await webApi<{
+        audioBase64: string;
+        mimeType: string;
+        c2paManifest?: { asset_sha256: string };
+      }>('/api/v1/playground/tts', '', {
+        method: 'POST',
+        body: { text: pgText, voice_id: 'voice_aria_v4' },
+      });
+      if (res.ok && res.data) {
+        setPgAudioUrl(`data:${res.data.mimeType};base64,${res.data.audioBase64}`);
+        setPgC2pa(res.data.c2paManifest?.asset_sha256 || '');
+        const entry = { text: pgText, at: new Date().toISOString(), c2pa: res.data.c2paManifest?.asset_sha256 || '' };
+        setPgHistory((prev) => {
+          const next = [entry, ...prev].slice(0, 5);
+          try {
+            localStorage.setItem('nexaspeech_playground_history', JSON.stringify(next));
+          } catch {
+            /* storage unavailable — history stays in memory only */
+          }
+          return next;
+        });
+      } else {
+        setPgError(res.error?.message || 'The free sample could not be synthesized. Try again — no account needed.');
+      }
+    } catch {
+      setPgError('The playground is unreachable right now. Check your connection and try again.');
+    } finally {
+      setPgBusy(false);
     }
   };
 
@@ -157,10 +195,12 @@ export function App() {
       { method: 'POST', body: { userCode } }
     );
     if (res.ok && res.data) {
+      setActivateOk(true);
       setActivateMsg(`Paired Desktop Device (${res.data.userCode})! Ed25519 entitlement active.`);
       setHandoffUri(res.data.handoffUri);
       void hydrateSession(token);
     } else {
+      setActivateOk(false);
       setActivateMsg(res.error?.message || 'Code invalid or expired');
     }
   };
@@ -184,45 +224,65 @@ export function App() {
   };
 
   return (
-    <div className="min-h-screen bg-slate-950 text-slate-100">
-      <header className="border-b border-slate-800 bg-slate-900/90 px-6 py-4 flex flex-wrap items-center justify-between gap-4">
+    <div className="nx-app">
+      <a href="#main" className="nx-skip-link">
+        Skip to main content
+      </a>
+      <header className="nx-header px-6 py-4 flex flex-wrap items-center justify-between gap-4">
         <div className="flex items-center gap-6">
           <button
             type="button"
             onClick={() => setView('home')}
-            className="text-base font-black tracking-tight text-white cursor-pointer"
+            className="text-base font-black tracking-tight text-[var(--nx-text)] cursor-pointer"
           >
-            NEXA<span className="text-sky-400">SPEECH</span>
+            NEXA<span className="text-[var(--nx-accent-text)]">SPEECH</span>
           </button>
-          <nav className="flex flex-wrap gap-3 text-xs font-semibold text-slate-300">
-            <button type="button" onClick={() => setView('home')} className="hover:text-white cursor-pointer">
+          <nav aria-label="Primary" className="flex flex-wrap gap-3 text-xs font-semibold text-[var(--nx-text-2)]">
+            <button
+              type="button"
+              onClick={() => setView('home')}
+              aria-current={view === 'home' ? 'page' : undefined}
+              className="hover:text-[var(--nx-text)] cursor-pointer"
+            >
               Playground
             </button>
-            <button type="button" onClick={() => setView('showcases')} className="hover:text-white cursor-pointer">
+            <button
+              type="button"
+              onClick={() => setView('showcases')}
+              aria-current={view === 'showcases' ? 'page' : undefined}
+              className="hover:text-[var(--nx-text)] cursor-pointer"
+            >
               Products &amp; Desktop App
             </button>
             <button
               type="button"
               data-testid="nav-activate-device"
               onClick={() => setView('activate')}
-              className="hover:text-white cursor-pointer"
+              aria-current={view === 'activate' ? 'page' : undefined}
+              className="hover:text-[var(--nx-text)] cursor-pointer"
             >
               Pair Desktop (`/activate`)
             </button>
-            <button type="button" onClick={() => setView('pricing')} className="hover:text-white cursor-pointer">
+            <button
+              type="button"
+              onClick={() => setView('pricing')}
+              aria-current={view === 'pricing' ? 'page' : undefined}
+              className="hover:text-[var(--nx-text)] cursor-pointer"
+            >
               Plans (Stage 3)
             </button>
           </nav>
         </div>
 
         <div className="flex items-center gap-3 text-xs">
+          <ThemeToggle mode={themeMode} onCycle={cycleTheme} />
           <a
             href={
               (import.meta.env.DEV ? 'http://localhost:5174/app/' : '/app/') +
               (token ? `?token=${encodeURIComponent(token)}` : '')
             }
             data-testid="link-launch-studio"
-            className="rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 px-3.5 py-1.5 font-bold text-sky-300"
+            className="rounded-lg bg-[var(--nx-panel-2)] hover:bg-[var(--nx-hover)] border border-[var(--nx-border-strong)] px-3.5 py-1.5 font-bold text-[var(--nx-accent-text)]"
           >
             Open NexaSpeech Studio (/app)
           </a>
@@ -248,17 +308,17 @@ export function App() {
         </div>
       </header>
 
-      <main className="mx-auto max-w-6xl px-6 py-10 space-y-12">
+      <main id="main" tabIndex={-1} className="nx-main max-w-6xl px-6 py-10 space-y-12">
         {view === 'home' && (
           <>
             <section className="text-center space-y-4">
-              <span className="inline-block rounded-full border border-sky-500/40 bg-sky-950/60 px-3.5 py-1 text-xs font-semibold text-sky-300">
+              <span className="inline-block rounded-full border border-[var(--nx-accent-border)] bg-[var(--nx-accent-soft)] px-3.5 py-1 text-xs font-semibold text-[var(--nx-accent-text)]">
                 Sovereign Multimodal AI · 4K Hyperframes Avatars · Expressive v4 Voice · On-Device WebGPU &amp; Tauri v2
               </span>
-              <h1 className="text-3xl sm:text-5xl font-black tracking-tight text-white">
+              <h1 className="text-3xl sm:text-5xl font-black tracking-tight text-[var(--nx-text)]">
                 Studio-Grade 4K AI Avatars, Expressive Voices &amp; Conversational Agents
               </h1>
-              <p className="mx-auto max-w-2xl text-sm text-slate-400">
+              <p className="mx-auto max-w-2xl text-sm text-[var(--nx-muted)]">
                 Word-aligned multi-scene 4K video composition, 100,000-character stitched expressive speech,
                 5 GiB lip-synced video dubbing, and zero-stall hybrid local/cloud AI.
               </p>
@@ -268,16 +328,16 @@ export function App() {
             <section
               aria-label="Zero-Signup Interactive Playground"
               data-testid="zero-signup-playground"
-              className="rounded-2xl border border-slate-800 bg-slate-900/80 p-6 space-y-4"
+              className="rounded-2xl border border-[var(--nx-border)] bg-[var(--nx-panel)] p-6 space-y-4"
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <h2 className="text-sm font-bold text-white">Zero-Signup Interactive Playground</h2>
+                <h2 className="text-sm font-bold text-[var(--nx-text)]">Zero-Signup Interactive Playground</h2>
                 <div className="flex gap-2 text-xs">
                   <button
                     type="button"
                     onClick={() => setPgTab('tts')}
                     className={`rounded-lg px-3 py-1 font-semibold cursor-pointer ${
-                      pgTab === 'tts' ? 'bg-sky-600 text-white' : 'bg-slate-800 text-slate-300'
+                      pgTab === 'tts' ? 'bg-sky-600 text-white' : 'bg-[var(--nx-panel-2)] text-[var(--nx-text-2)]'
                     }`}
                   >
                     1. Instant Expressive TTS
@@ -287,7 +347,7 @@ export function App() {
                     data-testid="pg-tab-stem"
                     onClick={() => setPgTab('stem')}
                     className={`rounded-lg px-3 py-1 font-semibold cursor-pointer ${
-                      pgTab === 'stem' ? 'bg-sky-600 text-white' : 'bg-slate-800 text-slate-300'
+                      pgTab === 'stem' ? 'bg-sky-600 text-white' : 'bg-[var(--nx-panel-2)] text-[var(--nx-text-2)]'
                     }`}
                   >
                     2. On-Device WebGPU Stem Isolator
@@ -296,7 +356,7 @@ export function App() {
                     type="button"
                     onClick={() => setPgTab('avatar')}
                     className={`rounded-lg px-3 py-1 font-semibold cursor-pointer ${
-                      pgTab === 'avatar' ? 'bg-sky-600 text-white' : 'bg-slate-800 text-slate-300'
+                      pgTab === 'avatar' ? 'bg-sky-600 text-white' : 'bg-[var(--nx-panel-2)] text-[var(--nx-text-2)]'
                     }`}
                   >
                     3. 60fps Hyperframes Avatar Preview
@@ -306,28 +366,64 @@ export function App() {
 
               {pgTab === 'tts' && (
                 <div className="space-y-3 text-xs">
+                  <label className="nx-field-label" htmlFor="pg-tts-input">
+                    Try it — type anything, add an acting tag like [excited] or [whispers]
+                  </label>
                   <textarea
+                    id="pg-tts-input"
                     data-testid="pg-tts-input"
+                    aria-label="Playground text to synthesize"
                     rows={3}
                     value={pgText}
                     onChange={(e) => setPgText(e.target.value)}
-                    className="w-full rounded-xl border border-slate-700 bg-slate-950 p-3 text-white"
+                    className="w-full rounded-xl border border-[var(--nx-border-strong)] bg-[var(--nx-bg-deep)] p-3 text-[var(--nx-text)]"
                   />
                   <div className="flex items-center justify-between">
-                    <span className="text-slate-400">Supports inline acting tags: `[excited]`, `[whispers]`, `[laughs]`</span>
+                    <span className="text-[var(--nx-muted)]">Supports inline acting tags: `[excited]`, `[whispers]`, `[laughs]`</span>
                     <button
                       type="button"
                       data-testid="pg-btn-run-tts"
                       onClick={runZeroSignupPlaygroundTts}
-                      className="rounded-lg bg-sky-600 hover:bg-sky-500 px-4 py-2 font-bold text-white cursor-pointer"
+                      disabled={pgBusy}
+                      aria-busy={pgBusy}
+                      className="rounded-lg bg-sky-600 hover:bg-sky-500 px-4 py-2 font-bold text-white cursor-pointer disabled:opacity-60 disabled:cursor-wait"
                     >
-                      Synthesize Free Sample
+                      {pgBusy ? 'Synthesizing…' : 'Synthesize Free Sample'}
                     </button>
                   </div>
+                  {pgBusy && <LoadingState label="Synthesizing your free sample…" />}
+                  {pgError && (
+                    <p role="alert" className="text-[var(--nx-danger-text)]">
+                      {pgError}
+                    </p>
+                  )}
                   {pgAudioUrl && (
                     <div data-testid="pg-tts-output" className="space-y-1">
                       <audio controls src={pgAudioUrl} className="w-full" />
-                      {pgC2pa && <p className="font-mono text-emerald-400">C2PA Provenance SHA-256: {pgC2pa}</p>}
+                      <div className="flex items-center gap-3">
+                        <a
+                          href={pgAudioUrl}
+                          download="nexaspeech-playground-sample.wav"
+                          data-testid="pg-btn-download-sample"
+                          className="rounded-lg bg-[var(--nx-accent)] px-3 py-1.5 font-bold text-[var(--nx-accent-on)]"
+                        >
+                          Download Sample (1 click)
+                        </a>
+                        {pgC2pa && <p className="font-mono text-[var(--nx-success-text)]">C2PA Provenance SHA-256: {pgC2pa}</p>}
+                      </div>
+                    </div>
+                  )}
+                  {pgHistory.length > 0 && (
+                    <div className="rounded border border-[var(--nx-border)] bg-[var(--nx-bg-deep)] p-2.5">
+                      <p className="font-semibold text-[var(--nx-text-2)]">Recent playground samples (this browser)</p>
+                      <ul className="mt-1 space-y-1 text-[var(--nx-muted)]">
+                        {pgHistory.map((h, i) => (
+                          <li key={i} className="truncate">
+                            {new Date(h.at).toLocaleTimeString()} — “{h.text.slice(0, 80)}”
+                            {h.c2pa ? ` · C2PA ${h.c2pa.slice(0, 12)}…` : ''}
+                          </li>
+                        ))}
+                      </ul>
                     </div>
                   )}
                 </div>
@@ -335,7 +431,7 @@ export function App() {
 
               {pgTab === 'stem' && (
                 <div className="space-y-3 text-xs">
-                  <p className="text-slate-300">
+                  <p className="text-[var(--nx-text-2)]">
                     Runs Speechma&apos;s 25%-compute single-stem vocal subtraction (`bgm = mix - vocals`) directly in browser WebGPU/WASM.
                   </p>
                   <button
@@ -346,12 +442,12 @@ export function App() {
                   >
                     Isolate Vocal &amp; Music Stems Locally
                   </button>
-                  {pgStemStatus && <p className="font-mono text-emerald-300">{pgStemStatus}</p>}
+                  {pgStemStatus && <p className="font-mono text-[var(--nx-success-text)]">{pgStemStatus}</p>}
                 </div>
               )}
 
               {pgTab === 'avatar' && (
-                <div className="aspect-video max-h-72 w-full overflow-hidden rounded-xl border border-slate-800 bg-slate-950">
+                <div className="aspect-video max-h-72 w-full overflow-hidden rounded-xl border border-[var(--nx-border)] bg-[var(--nx-bg-deep)]">
                   <HyperframesPlayer
                     playing
                     words={[
@@ -369,10 +465,10 @@ export function App() {
 
         {view === 'showcases' && (
           <section className="space-y-6">
-            <div className="rounded-2xl border border-sky-500/40 bg-slate-900 p-6 flex flex-wrap items-center justify-between gap-4">
+            <div className="rounded-2xl border border-[var(--nx-accent-border)] bg-[var(--nx-panel)] p-6 flex flex-wrap items-center justify-between gap-4">
               <div>
-                <h2 className="text-lg font-black text-white">Download NexaSpeech Studio Desktop (`nexaspeech`)</h2>
-                <p className="text-xs text-slate-400">
+                <h2 className="text-lg font-black text-[var(--nx-text)]">Download NexaSpeech Studio Desktop (`nexaspeech`)</h2>
+                <p className="text-xs text-[var(--nx-muted)]">
                   Native Tauri v2 Rust shell · Offline Ed25519 entitlement guard · Local `ort` ONNX Runtime &amp; FFmpeg 4K compositor.
                 </p>
               </div>
@@ -390,9 +486,9 @@ export function App() {
                 ['Scribe STT & PII Guard', '99+ language diarization, keyterm boosting, and transcript + audio bleep PII redaction.'],
                 ['Graph Conversational Agents', 'Directed-graph nodes+edges, RAG, MCP tools, Web/Widget/LiveKit/SIP/WhatsApp (zero Twilio).'],
               ].map(([title, desc]) => (
-                <div key={title} className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-1.5">
-                  <h3 className="font-bold text-white">{title}</h3>
-                  <p className="text-slate-400">{desc}</p>
+                <div key={title} className="rounded-xl border border-[var(--nx-border)] bg-[var(--nx-panel)] p-4 space-y-1.5">
+                  <h3 className="font-bold text-[var(--nx-text)]">{title}</h3>
+                  <p className="text-[var(--nx-muted)]">{desc}</p>
                 </div>
               ))}
             </div>
@@ -402,16 +498,16 @@ export function App() {
         {view === 'auth' && (
           <form
             onSubmit={handleAuthSubmit}
-            className="mx-auto max-w-md rounded-2xl border border-slate-800 bg-slate-900 p-6 space-y-4 text-xs"
+            className="mx-auto max-w-md rounded-2xl border border-[var(--nx-border)] bg-[var(--nx-panel)] p-6 space-y-4 text-xs"
           >
             <div className="flex justify-between items-center">
-              <h2 className="text-base font-black text-white">
+              <h2 className="text-base font-black text-[var(--nx-text)]">
                 {authMode === 'register' ? 'Create Your NexaSpeech Account' : 'Sign In to NexaSpeech'}
               </h2>
               <button
                 type="button"
                 onClick={() => setAuthMode((m) => (m === 'register' ? 'login' : 'register'))}
-                className="text-sky-400 underline cursor-pointer"
+                className="text-[var(--nx-accent-text)] underline cursor-pointer"
               >
                 {authMode === 'register' ? 'Have an account? Sign In' : 'Need an account? Register'}
               </button>
@@ -419,28 +515,39 @@ export function App() {
             {authMode === 'register' && (
               <input
                 data-testid="web-auth-name"
+                aria-label="Your name"
+                autoComplete="name"
                 placeholder="Your Name"
                 value={name}
                 onChange={(e) => setName(e.target.value)}
-                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
+                className="w-full rounded-lg border border-[var(--nx-border-strong)] bg-[var(--nx-bg-deep)] px-3 py-2 text-[var(--nx-text)]"
               />
             )}
             <input
               data-testid="web-auth-email"
+              type="email"
+              aria-label="Email address"
+              autoComplete="email"
               placeholder="you@company.com"
               value={email}
               onChange={(e) => setEmail(e.target.value)}
-              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
+              className="w-full rounded-lg border border-[var(--nx-border-strong)] bg-[var(--nx-bg-deep)] px-3 py-2 text-[var(--nx-text)]"
             />
             <input
               data-testid="web-auth-password"
               type="password"
+              aria-label="Password (8 or more characters)"
+              autoComplete={authMode === 'register' ? 'new-password' : 'current-password'}
               placeholder="Password (8+ chars)"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
-              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
+              className="w-full rounded-lg border border-[var(--nx-border-strong)] bg-[var(--nx-bg-deep)] px-3 py-2 text-[var(--nx-text)]"
             />
-            {authError && <p className="text-rose-400">{authError}</p>}
+            {authError && (
+              <p role="alert" className="text-[var(--nx-danger-text)]">
+                {authError}
+              </p>
+            )}
             <button
               type="submit"
               data-testid="web-auth-submit"
@@ -454,18 +561,112 @@ export function App() {
         {view === 'onboarding' && (
           <div
             data-testid="onboarding-card"
-            className="mx-auto max-w-lg rounded-2xl border border-slate-800 bg-slate-900 p-6 space-y-4 text-xs"
+            className="mx-auto max-w-lg rounded-2xl border border-[var(--nx-border)] bg-[var(--nx-panel)] p-6 space-y-4 text-xs"
           >
-            <h2 className="text-base font-black text-white">Welcome to NexaSpeech, {user?.name}!</h2>
-            <p className="text-slate-400">
-              Your workspace includes 250,000 starter multimodal units. You can customize preferences or jump straight in.
-            </p>
-            <div className="flex gap-3">
+            {/* Step indicator — screen-reader text + visual dots */}
+            <ol aria-label="Onboarding progress" className="flex items-center gap-2 text-[11px] font-semibold">
+              {['Welcome', 'First creation', 'Done'].map((label, i) => (
+                <li key={label} className="flex items-center gap-1.5" aria-current={onbStep === i ? 'step' : undefined}>
+                  <span
+                    aria-hidden="true"
+                    className={`inline-flex h-5 w-5 items-center justify-center rounded-full ${
+                      onbStep >= i ? 'bg-sky-600 text-white' : 'bg-[var(--nx-panel-2)] text-[var(--nx-muted)]'
+                    }`}
+                  >
+                    {i + 1}
+                  </span>
+                  <span className={onbStep === i ? 'text-[var(--nx-text)]' : 'text-[var(--nx-muted)]'}>{label}</span>
+                </li>
+              ))}
+            </ol>
+
+            {onbStep === 0 && (
+              <>
+                <h2 className="text-base font-black text-[var(--nx-text)]">Welcome to NexaSpeech, {user?.name}!</h2>
+                <p className="text-[var(--nx-muted)]">
+                  Your workspace includes 250,000 starter multimodal units. You can customize preferences or jump
+                  straight in — onboarding takes about 30 seconds and you can skip it at any point.
+                </p>
+              </>
+            )}
+
+            {onbStep === 1 && (
+              <>
+                <h2 className="text-base font-black text-[var(--nx-text)]">What do you want to make first?</h2>
+                <p className="text-[var(--nx-muted)]">Pick one — it opens in NexaSpeech Studio. You can do the rest later.</p>
+                <div className="grid gap-2">
+                  {[
+                    { label: '4K Avatar Studio', desc: 'Word-aligned multi-scene avatar video', tab: 'studio_v4' },
+                    { label: 'Expressive Voice Lab', desc: 'Clone a voice or synthesize expressive speech', tab: 'expressive_tts' },
+                    { label: 'Video Translate', desc: 'Dub a video with lip-synced translation', tab: 'translate_agent' },
+                  ].map((opt) => (
+                    <a
+                      key={opt.tab}
+                      href={
+                        (import.meta.env.DEV ? 'http://localhost:5174/app/' : '/app/') +
+                        (token ? `?token=${encodeURIComponent(token)}` : '')
+                      }
+                      className="rounded-xl border border-[var(--nx-border-strong)] bg-[var(--nx-panel-2)] p-3 hover:border-[var(--nx-accent-border)]"
+                    >
+                      <span className="block font-bold text-[var(--nx-text)]">{opt.label}</span>
+                      <span className="text-[var(--nx-muted)]">{opt.desc}</span>
+                    </a>
+                  ))}
+                </div>
+              </>
+            )}
+
+            {onbStep === 2 && (
+              <>
+                <h2 className="text-base font-black text-[var(--nx-text)]">You&apos;re all set, {user?.name}.</h2>
+                <p className="text-[var(--nx-muted)]">
+                  Your workspace, 250,000 starter units and API keys are waiting in your portal. Open the Studio to
+                  start creating, or come back any time.
+                </p>
+              </>
+            )}
+
+            <div className="flex flex-wrap items-center gap-3 pt-1">
+              {onbStep === 0 && (
+                <button
+                  type="button"
+                  onClick={() => setOnbStep(1)}
+                  className="rounded-lg bg-sky-600 hover:bg-sky-500 px-4 py-2 font-bold text-white cursor-pointer"
+                >
+                  Continue →
+                </button>
+              )}
+              {onbStep === 1 && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setOnbStep(2)}
+                    className="rounded-lg bg-sky-600 hover:bg-sky-500 px-4 py-2 font-bold text-white cursor-pointer"
+                  >
+                    Done — take me in
+                  </button>
+                  <button type="button" onClick={() => setOnbStep(0)} className="nx-btn nx-btn-ghost">
+                    ← Back
+                  </button>
+                </>
+              )}
+              {onbStep === 2 && (
+                <a
+                  href={
+                    (import.meta.env.DEV ? 'http://localhost:5174/app/' : '/app/') +
+                    (token ? `?token=${encodeURIComponent(token)}` : '')
+                  }
+                  className="rounded-lg bg-sky-600 hover:bg-sky-500 px-4 py-2 font-bold text-white"
+                >
+                  Open NexaSpeech Studio →
+                </a>
+              )}
+              {/* 1-click skip is available on every step and never blocks. */}
               <button
                 type="button"
                 data-testid="btn-skip-onboarding"
                 onClick={handleSkipOnboarding}
-                className="rounded-lg bg-sky-600 hover:bg-sky-500 px-4 py-2 font-bold text-white cursor-pointer"
+                className="rounded-lg border border-[var(--nx-border-strong)] px-4 py-2 font-bold text-[var(--nx-text-2)] hover:bg-[var(--nx-hover)] cursor-pointer"
               >
                 Skip Onboarding in 1 Click →
               </button>
@@ -474,18 +675,28 @@ export function App() {
         )}
 
         {view === 'activate' && (
-          <div className="mx-auto max-w-md rounded-2xl border border-slate-800 bg-slate-900 p-6 space-y-4 text-xs">
-            <h2 className="text-base font-black text-white">Pair `NexaSpeech Studio` Desktop (`/activate`)</h2>
-            <p className="text-slate-400">
+          <div className="mx-auto max-w-md rounded-2xl border border-[var(--nx-border)] bg-[var(--nx-panel)] p-6 space-y-4 text-xs">
+            <h2 className="text-base font-black text-[var(--nx-text)]">Pair `NexaSpeech Studio` Desktop (`/activate`)</h2>
+            <p className="text-[var(--nx-muted)]">
               Enter the 8-character RFC 8628 code (`ABCD-1234`) shown in your Tauri Desktop app to issue an offline-verifiable Ed25519 entitlement.
             </p>
+            <label className="nx-field-label" htmlFor="input-activate-code">
+              8-character pairing code from your desktop app
+            </label>
             <input
+              id="input-activate-code"
               data-testid="input-activate-code"
+              aria-label="8-character desktop pairing code"
+              aria-describedby="activate-help"
+              aria-invalid={activateMsg !== '' && !activateOk}
               placeholder="ABCD-1234"
               value={userCode}
               onChange={(e) => setUserCode(e.target.value)}
-              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-center font-mono text-base tracking-widest text-white uppercase"
+              className="w-full rounded-lg border border-[var(--nx-border-strong)] bg-[var(--nx-bg-deep)] px-3 py-2 text-center font-mono text-base tracking-widest text-[var(--nx-text)] uppercase"
             />
+            <p id="activate-help" className="text-[var(--nx-muted)]">
+              The code expires after a few minutes — if it does, ask the desktop app for a fresh one.
+            </p>
             <button
               type="button"
               data-testid="btn-approve-device"
@@ -495,34 +706,49 @@ export function App() {
               Authorize Desktop Studio
             </button>
             {activateMsg && (
-              <p data-testid="activate-status-msg" className="text-emerald-400 font-semibold">
+              <p
+                data-testid="activate-status-msg"
+                role={activateOk ? 'status' : 'alert'}
+                className={`font-semibold ${activateOk ? 'text-[var(--nx-success-text)]' : 'text-[var(--nx-danger-text)]'}`}
+              >
                 {activateMsg}
               </p>
             )}
             {handoffUri && (
-              <p className="font-mono text-[11px] text-sky-300 break-all">Deep-Link Handoff: {handoffUri}</p>
+              <p className="font-mono text-[11px] text-[var(--nx-accent-text)] break-all">Deep-Link Handoff: {handoffUri}</p>
             )}
           </div>
         )}
 
         {view === 'portal' && user && (
           <div data-testid="user-workspace-portal" className="grid grid-cols-1 md:grid-cols-2 gap-5 text-xs">
-            <div className="rounded-xl border border-slate-800 bg-slate-900 p-5 space-y-3">
-              <h3 className="text-sm font-bold text-white">Workspace &amp; Double-Entry Usage Ledger</h3>
+            <div className="rounded-xl border border-[var(--nx-border)] bg-[var(--nx-panel)] p-5 space-y-3">
+              <h3 className="text-sm font-bold text-[var(--nx-text)]">Workspace &amp; Double-Entry Usage Ledger</h3>
               <p>
-                Signed in as <strong>{user.email}</strong> · Plan: <span className="uppercase text-sky-400">{user.plan}</span>
+                Signed in as <strong>{user.email}</strong> · Plan: <span className="uppercase text-[var(--nx-accent-text)]">{user.plan}</span>
               </p>
               {usage && (
-                <div className="grid grid-cols-2 gap-2 rounded bg-slate-950 p-3 font-mono">
+                <div className="grid grid-cols-2 gap-2 rounded bg-[var(--nx-bg-deep)] p-3 font-mono">
                   <div>Available: {usage.available.toLocaleString()}</div>
                   <div>Held: {usage.held.toLocaleString()}</div>
                   <div>Settled: {usage.settled.toLocaleString()}</div>
-                  <div className="text-emerald-400">Refunded: {usage.refunded.toLocaleString()}</div>
+                  <div className="text-[var(--nx-success-text)]">Refunded: {usage.refunded.toLocaleString()}</div>
                 </div>
               )}
-              <h4 className="font-bold text-slate-300 pt-2">Paired Tauri Desktop Devices ({devices.length})</h4>
-              {devices.map((d) => (
-                <div key={d.id} className="flex items-center justify-between rounded bg-slate-950 p-2">
+              <h4 className="font-bold text-[var(--nx-text-2)] pt-2">Paired Tauri Desktop Devices ({devices.length})</h4>
+              {devices.length === 0 ? (
+                <EmptyState
+                  title="No desktop devices paired yet"
+                  body="Open NexaSpeech Studio on your desktop, copy its 8-character code, and pair it here to unlock offline Ed25519 entitlements."
+                  action={
+                    <button type="button" onClick={() => setView('activate')} className="nx-btn nx-btn-primary">
+                      Pair a desktop →
+                    </button>
+                  }
+                />
+              ) : (
+                devices.map((d) => (
+                <div key={d.id} className="flex items-center justify-between rounded bg-[var(--nx-bg-deep)] p-2">
                   <span>{d.device_name}</span>
                   <button
                     type="button"
@@ -530,16 +756,17 @@ export function App() {
                       await webApi(`/api/device/${d.id}`, token, { method: 'DELETE' });
                       void hydrateSession(token);
                     }}
-                    className="text-rose-400 underline cursor-pointer"
+                    className="text-[var(--nx-danger-text)] underline cursor-pointer"
                   >
                     Revoke
                   </button>
                 </div>
-              ))}
+                ))
+              )}
             </div>
 
-            <div className="rounded-xl border border-slate-800 bg-slate-900 p-5 space-y-3">
-              <h3 className="text-sm font-bold text-white">Developers Portal (`nxs_live_*` &amp; MCP Server)</h3>
+            <div className="rounded-xl border border-[var(--nx-border)] bg-[var(--nx-panel)] p-5 space-y-3">
+              <h3 className="text-sm font-bold text-[var(--nx-text)]">Developers Portal (`nxs_live_*` &amp; MCP Server)</h3>
               <button
                 type="button"
                 data-testid="btn-mint-nxs-key"
@@ -549,16 +776,43 @@ export function App() {
                 + Mint `nxs_live_*` API Key
               </button>
               {newlyMintedKey && (
-                <div data-testid="minted-api-key" className="rounded border border-emerald-600 bg-emerald-950/40 p-2.5 font-mono text-emerald-300 break-all">
+                <div data-testid="minted-api-key" className="rounded border border-[var(--nx-success-border)] bg-[var(--nx-success-soft)] p-2.5 font-mono text-[var(--nx-success-text)] break-all">
                   {newlyMintedKey}
                 </div>
               )}
               <div className="space-y-1">
-                {apiKeys.map((k) => (
-                  <div key={k.id} className="rounded bg-slate-950 p-2 font-mono">
-                    {k.name} — {k.keyPrefix}
-                  </div>
-                ))}
+                {apiKeys.length === 0 ? (
+                  <EmptyState
+                    title="No API keys yet"
+                    body="Mint your first nxs_live_* key to call the Developer API and MCP server. The full key is shown once — copy it immediately."
+                  />
+                ) : (
+                  apiKeys.map((k) => (
+                    <div key={k.id} className="rounded bg-[var(--nx-bg-deep)] p-2 font-mono">
+                      {k.name} — {k.keyPrefix}
+                    </div>
+                  ))
+                )}
+              </div>
+              <div className="rounded border border-slate-800 bg-slate-950 p-3">
+                <h4 className="font-bold text-slate-200">MCP Quickstart (Claude / Codex / any MCP client)</h4>
+                <pre className="mt-1 overflow-x-auto font-mono text-[11px] text-sky-300">{`{
+  "mcpServers": {
+    "nexaspeech": {
+      "url": "https://nexaspeech.com/api/mcp",
+      "headers": { "Authorization": "Bearer nxs_live_…" }
+    }
+  }
+}`}</pre>
+                <p className="mt-1 text-slate-500">
+                  Tools: tts.synthesize, dialogue.synthesize, video.translate, avatars.list. Keys are SHA-256 hashed
+                  at rest and shown once at mint time.
+                </p>
+                <h4 className="mt-3 font-bold text-slate-200">REST Quickstart</h4>
+                <pre className="mt-1 overflow-x-auto font-mono text-[11px] text-sky-300">{`curl -X POST https://nexaspeech.com/v1/tts/synthesize \\
+  -H "Authorization: Bearer nxs_live_…" \\
+  -H "Content-Type: application/json" \\
+  -d '{"voice_id":"voice_aria_v4","model_id":"nexa_expressive_v4","text":"Hello NexaSpeech"}'`}</pre>
               </div>
             </div>
           </div>
@@ -566,17 +820,17 @@ export function App() {
 
         {view === 'pricing' && (
           <section className="space-y-5 text-xs">
-            <div className="rounded-xl border border-amber-500/40 bg-amber-950/30 p-4 text-amber-200">
+            <div className="rounded-xl border border-[var(--nx-warn-border)] bg-[var(--nx-warn-soft)] p-4 text-[var(--nx-warn-text)]">
               <strong>Stage 3 Commercial Billing Standby:</strong> Per project deployment gate, Stripe Checkout stays in graceful{' '}
               <code>disabled</code> mode until live verification completes. All accounts receive admin-governed workspace grants.
             </div>
             <div className="grid grid-cols-1 md:grid-cols-5 gap-3">
               {Object.values(STAGE3_PLAN_CATALOG).map((plan) => (
-                <div key={plan.tier} className="rounded-xl border border-slate-800 bg-slate-900 p-4 space-y-2">
-                  <h3 className="text-sm font-black text-white">{plan.name}</h3>
-                  <p className="text-xl font-black text-sky-400">${plan.monthlyUsd}/mo</p>
-                  <p className="text-slate-400">Max Export: {plan.features.maxResolution.toUpperCase()}</p>
-                  <p className="text-slate-400">{plan.features.monthlyCredits.toLocaleString()} credits/mo</p>
+                <div key={plan.tier} className="rounded-xl border border-[var(--nx-border)] bg-[var(--nx-panel)] p-4 space-y-2">
+                  <h3 className="text-sm font-black text-[var(--nx-text)]">{plan.name}</h3>
+                  <p className="text-xl font-black text-[var(--nx-accent-text)]">${plan.monthlyUsd}/mo</p>
+                  <p className="text-[var(--nx-muted)]">Max Export: {plan.features.maxResolution.toUpperCase()}</p>
+                  <p className="text-[var(--nx-muted)]">{plan.features.monthlyCredits.toLocaleString()} credits/mo</p>
                 </div>
               ))}
             </div>

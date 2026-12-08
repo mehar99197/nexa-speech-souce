@@ -1,5 +1,6 @@
 'use strict';
 
+const crypto = require('node:crypto');
 const express = require('express');
 const { STAGE3_PLAN_CATALOG, TtsSynthesisRequestSchema } = require('@nexaspeech/shared-contract');
 const aiRouter = require('../services/aiRouter');
@@ -91,12 +92,23 @@ mcpRouter.post(
         return res.json({ jsonrpc, id, result: { content: [{ type: 'text', text: JSON.stringify(models) }] } });
       }
       if (toolName === 'nexaspeech.synthesize_tts') {
-        const synth = await aiRouter.synthesizeTts({
+        // SECURITY: validate MCP tool arguments through the same Zod schema
+        // as the REST endpoint. Previously raw `params.arguments` flowed
+        // straight into the router (unbounded text, unvalidated settings).
+        const parsed = TtsSynthesisRequestSchema.safeParse({
           voice_id: args.voice_id || 'voice_aria_v4',
           model_id: args.model_id || 'nexa_expressive_v4',
           text: String(args.text || 'Hello from MCP'),
           sign_with_c2pa: true,
         });
+        if (!parsed.success) {
+          return res.status(400).json({
+            jsonrpc,
+            id,
+            error: { code: -32602, message: `Invalid params: ${parsed.error.issues[0]?.message || 'validation failed'}` },
+          });
+        }
+        const synth = await aiRouter.synthesizeTts(parsed.data);
         return res.json({
           jsonrpc,
           id,
@@ -146,11 +158,62 @@ billingRouter.post(
   })
 );
 
-billingRouter.post(
-  '/webhooks/stripe',
+// ============================================================================
+// STRIPE WEBHOOK (`POST /api/webhooks/stripe`, CONTRACT.md §3, Stage 3)
+// Canonical path per CONTRACT.md. Signature-verified with HMAC-SHA256 against
+// STRIPE_WEBHOOK_SECRET using the RAW request body (captured in app.js) —
+// no Stripe SDK dependency. Events are deduplicated via stripe_webhook_events.
+// ============================================================================
+/**
+ * Verifies a Stripe `Stripe-Signature` header (`t=<ts>,v1=<hex>`) against
+ * `HMAC-SHA256(webhookSecret, "<ts>.<rawBody>")` with a 300s replay window.
+ * Returns false on any missing/malformed header, stale timestamp, or bad MAC.
+ * SECURITY version kept over Backend's: requires the raw body Buffer (no
+ * re-serialized JSON fallback) and compares hex buffers with timingSafeEqual.
+ */
+function verifyStripeSignature(req) {
+  const secret = config.STRIPE_WEBHOOK_SECRET;
+  const rawBody = req.rawBody;
+  const header = String(req.headers['stripe-signature'] || '');
+  if (!secret || !Buffer.isBuffer(rawBody) || !header) return false;
+  const parts = Object.fromEntries(
+    header.split(',').map((kv) => {
+      const [k, ...rest] = kv.split('=');
+      return [k.trim(), rest.join('=').trim()];
+    })
+  );
+  const ts = Number(parts.t);
+  if (!Number.isFinite(ts) || Math.abs(Math.floor(Date.now() / 1000) - ts) > 300) return false;
+  if (!parts.v1) return false;
+  const expected = crypto
+    .createHmac('sha256', secret)
+    .update(`${ts}.${rawBody.toString('utf8')}`, 'utf8')
+    .digest('hex');
+  try {
+    const sigBuf = Buffer.from(parts.v1, 'hex');
+    const expBuf = Buffer.from(expected, 'hex');
+    return sigBuf.length === expBuf.length && crypto.timingSafeEqual(sigBuf, expBuf);
+  } catch {
+    return false;
+  }
+}
+
+const stripeWebhookRouter = express.Router();
+
+stripeWebhookRouter.post(
+  '/stripe',
   asyncHandler(async (req, res) => {
     if (!config.STRIPE_SECRET_KEY) {
       return fail(res, 'BILLING_DISABLED', 'Stripe webhooks disabled while STRIPE_SECRET_KEY is unset', 503);
+    }
+    // SECURITY (fix): verify the Stripe-Signature HMAC-SHA256 over the RAW
+    // request bytes before trusting any event. Previously any unauthenticated
+    // POST with a fresh `id` was recorded as a genuine Stripe event — once
+    // fulfillment logic is added here, forged events could grant credits or
+    // plans. Uses the same `t,v1` scheme as Stripe's own SDK so no extra
+    // dependency is needed. 300s timestamp tolerance matches the worker HMAC.
+    if (!verifyStripeSignature(req)) {
+      return fail(res, 'INVALID_WEBHOOK_SIGNATURE', 'Stripe webhook signature verification failed', 400);
     }
     const eventId = String(req.body?.id || '');
     const eventType = String(req.body?.type || 'unknown');
@@ -168,4 +231,4 @@ billingRouter.post(
   })
 );
 
-module.exports = { developerRouter, mcpRouter, billingRouter };
+module.exports = { developerRouter, mcpRouter, billingRouter, stripeWebhookRouter };

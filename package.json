@@ -1,0 +1,26 @@
+{
+  "name": "nexaspeech-monorepo",
+  "version": "1.0.0",
+  "private": true,
+  "description": "NexaSpeech & NexaSpeech Studio — Sovereign Multimodal AI Avatar, Video, Voice, Dubbing & Agent Platform",
+  "packageManager": "pnpm@12.26.0",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "corepack pnpm --filter @nexaspeech/shared-contract build && corepack pnpm --filter @nexaspeech/hyperframes-engine build && corepack pnpm --filter @nexaspeech/studio build && corepack pnpm --filter @nexaspeech/admin-dashboard build && corepack pnpm --filter @nexaspeech/public-web build",
+    "test": "corepack pnpm --filter @nexaspeech/shared-contract test && corepack pnpm --filter @nexaspeech/hyperframes-engine test && UV_THREADPOOL_SIZE=2 corepack pnpm --filter @nexaspeech/control-api test && corepack pnpm --filter @nexaspeech/studio test",
+    "test:rust": "cargo test --manifest-path apps/desktop-tauri/src-tauri/Cargo.toml",
+    "test:python": "pytest workers/gpu-media-worker/tests -v",
+    "test:e2e": "playwright test",
+    "dev:api": "corepack pnpm --filter @nexaspeech/control-api dev",
+    "dev:studio": "corepack pnpm --filter @nexaspeech/studio dev",
+    "dev:admin": "corepack pnpm --filter @nexaspeech/admin-dashboard dev",
+    "dev:web": "corepack pnpm --filter @nexaspeech/public-web dev",
+    "license:keygen": "corepack pnpm --filter @nexaspeech/control-api license:keygen"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.52.0",
+    "typescript": "^5.8.2"
+  }
+}

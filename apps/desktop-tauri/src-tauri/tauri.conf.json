@@ -1,0 +1,46 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "NexaSpeech Studio",
+  "version": "1.0.0",
+  "identifier": "com.nexaspeech.studio",
+  "mainBinaryName": "nexaspeech",
+  "build": {
+    "beforeDevCommand": "pnpm --filter @nexaspeech/studio dev",
+    "devUrl": "http://localhost:5174",
+    "beforeBuildCommand": "pnpm --filter @nexaspeech/studio build",
+    "frontendDist": "../../studio/dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "NexaSpeech Studio",
+        "width": 1440,
+        "height": 900,
+        "minWidth": 1024,
+        "minHeight": 680,
+        "resizable": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self' https: data: blob:; media-src 'self' https: data: blob:; connect-src 'self' https: http://127.0.0.1:* http://localhost:* wss:"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["deb", "appimage", "nsis", "dmg"],
+    "shortDescription": "Sovereign AI Avatar, Video, Expressive Voice & Agent Studio"
+  },
+  "plugins": {
+    "deep-link": {
+      "desktop": {
+        "schemes": ["nexaspeech"]
+      }
+    },
+    "updater": {
+      "endpoints": [
+        "https://nexaspeech.com/api/releases/feed?product=nexaspeech&target={{target}}&arch={{arch}}&current_version={{current_version}}"
+      ],
+      "pubkey": "4a7c91e30b5d2284f01c8e7a6b3d92f1e4c0a8b5d2f7193c6e8a0b4d7f1c3e59"
+    }
+  }
+}

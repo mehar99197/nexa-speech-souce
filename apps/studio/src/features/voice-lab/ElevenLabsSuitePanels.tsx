@@ -1,0 +1,478 @@
+import React, { useMemo, useState } from 'react';
+import {
+  BUILTIN_MODEL_PARAM_SCHEMAS,
+  INLINE_ACTING_TAGS,
+  inferVoiceSettingsFamily,
+  splitTextForProsodyStitching,
+  AGENT_DEPLOY_CHANNELS,
+} from '@nexaspeech/shared-contract';
+import { studioApi } from '../../lib/api';
+import { detectLanguageInstant } from '../device-ai/deviceAiRuntime';
+import { saveClipToVault } from '../privacy-vault/PrivacyVault';
+
+export function ExpressiveTtsAndVoiceLabPanel() {
+  const [modelId, setModelId] = useState('nexa_expressive_v4');
+  const [voiceId, setVoiceId] = useState('voice_aria_v4');
+  const [text, setText] = useState('[excited] Welcome to NexaSpeech! [whispers] Notice how sliders morph dynamically per model schema.');
+  const [filterPreset, setFilterPreset] = useState<'none' | 'telephone' | 'radio' | 'podcast_warm' | 'megaphone'>('podcast_warm');
+  const [signC2pa, setSignC2pa] = useState(true);
+
+  const schemaDescriptor = useMemo(() => {
+    const family = inferVoiceSettingsFamily(modelId);
+    return BUILTIN_MODEL_PARAM_SCHEMAS[family];
+  }, [modelId]);
+
+  const [fieldValues, setFieldValues] = useState<Record<string, number | boolean | string>>({
+    stability: 0.5,
+    prosody_prompt: 'Warm keynote presence',
+  });
+
+  const handleModelSwitch = (nextModelId: string) => {
+    setModelId(nextModelId);
+    const nextDesc = BUILTIN_MODEL_PARAM_SCHEMAS[inferVoiceSettingsFamily(nextModelId)];
+    const defaults: Record<string, number | boolean | string> = {};
+    for (const f of nextDesc.fields) {
+      defaults[f.key] = f.defaultValue;
+    }
+    setFieldValues(defaults);
+  };
+
+  const [audioDataUrl, setAudioDataUrl] = useState('');
+  const [synthMeta, setSynthMeta] = useState('');
+
+  // Voice Cloning & Remixing state
+  const [cloneName, setCloneName] = useState('');
+  const [remixPrompt, setRemixPrompt] = useState('Deeper cinematic trailer resonance');
+  const [clonedVoices, setClonedVoices] = useState<Array<{ id: string; label: string }>>([]);
+
+  const detectedLang = useMemo(() => detectLanguageInstant(text), [text]);
+  const stitchedPreviewChunks = useMemo(() => splitTextForProsodyStitching(text, 2800), [text]);
+
+  const handleSynthesize = async () => {
+    const activeSettings: Record<string, unknown> = {};
+    for (const f of schemaDescriptor.fields) {
+      const val = fieldValues[f.key] ?? f.defaultValue;
+      if (val !== '') activeSettings[f.key] = val;
+    }
+
+    const res = await studioApi<{
+      requestId: string;
+      audioBase64: string;
+      mimeType: string;
+      providerUsed: string;
+      stitchedChunks: number;
+      c2paManifest?: { asset_sha256: string };
+    }>('/api/v1/tts/synthesize', {
+      method: 'POST',
+      body: {
+        voice_id: voiceId,
+        model_id: modelId,
+        text,
+        voice_settings: activeSettings,
+        audio_effects: { filter_preset: filterPreset, environment: 'studio', background_noise: 'none', noise_level: 0 },
+        sign_with_c2pa: signC2pa,
+      },
+    });
+
+    if (res.ok && res.data) {
+      const url = `data:${res.data.mimeType};base64,${res.data.audioBase64}`;
+      setAudioDataUrl(url);
+      setSynthMeta(
+        `Provider: ${res.data.providerUsed} · Stitched chunks: ${res.data.stitchedChunks}` +
+          (res.data.c2paManifest ? ` · C2PA SHA-256: ${res.data.c2paManifest.asset_sha256.slice(0, 14)}…` : '')
+      );
+      await saveClipToVault({
+        id: res.data.requestId,
+        title: text.slice(0, 48),
+        voiceId,
+        modelId,
+        audioBase64: res.data.audioBase64,
+        mimeType: res.data.mimeType,
+        createdAt: new Date().toISOString(),
+      });
+    } else {
+      setSynthMeta(res.error?.message || 'Synthesis failed');
+    }
+  };
+
+  const handleInstantClone = async () => {
+    if (!cloneName.trim()) return;
+    const res = await studioApi<{ voice_id: string; name: string }>('/api/v1/voices/clone', {
+      method: 'POST',
+      body: { name: cloneName, language_code: detectedLang.code },
+    });
+    if (res.ok && res.data) {
+      setClonedVoices((prev) => [...prev, { id: res.data!.voice_id, label: `${res.data!.name} (Cloned)` }]);
+      setVoiceId(res.data.voice_id);
+      setCloneName('');
+    }
+  };
+
+  const handleRemixVoice = async () => {
+    const res = await studioApi<{ voice_id: string; remixing_session_id: string }>(`/api/v1/voices/${voiceId}/remix`, {
+      method: 'POST',
+      body: { prompt: remixPrompt },
+    });
+    if (res.ok && res.data) {
+      setClonedVoices((prev) => [...prev, { id: res.data!.voice_id, label: `Remix (${res.data!.remixing_session_id})` }]);
+      setVoiceId(res.data.voice_id);
+    }
+  };
+
+  return (
+    <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 text-xs">
+      <div className="lg:col-span-7 rounded-xl border border-slate-700/60 bg-slate-900/70 p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-sm font-bold text-white">Schema-Driven Expressive TTS &amp; Prosody Stitching</h3>
+          <span className="rounded-full bg-sky-950 border border-sky-700 px-2.5 py-0.5 text-[11px] text-sky-300">
+            Lang ID: {detectedLang.label} ({detectedLang.code}) · Chunks: {stitchedPreviewChunks.length}
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+          <label className="space-y-1">
+            <span className="text-slate-400">Polymorphic Model Family</span>
+            <select
+              data-testid="select-tts-model"
+              value={modelId}
+              onChange={(e) => handleModelSwitch(e.target.value)}
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-white"
+            >
+              <option value="nexa_expressive_v4">Nexa Expressive v4 (Inline Tags + Prosody Prompt)</option>
+              <option value="eleven_multilingual_v2">Multilingual v2 (5-Slider Classic)</option>
+              <option value="eleven_flash_v2_5">Flash v2.5 (3-Slider Ultra-Low-Latency)</option>
+              <option value="fish_speech_1_5_oss">Fish-Speech 1.5 OSS Zero-Shot</option>
+            </select>
+          </label>
+          <label className="space-y-1">
+            <span className="text-slate-400">Voice Identity</span>
+            <select
+              value={voiceId}
+              onChange={(e) => setVoiceId(e.target.value)}
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-white"
+            >
+              <option value="voice_aria_v4">Aria — Keynote Expressive</option>
+              <option value="voice_marcus_v2">Marcus — Documentary Baritone</option>
+              <option value="voice_elena_flash">Elena — Spanish/Multilingual Flash</option>
+              <option value="voice_kenji_oss">Kenji — Fish-Speech 1.5 OSS</option>
+              {clonedVoices.map((cv) => (
+                <option key={cv.id} value={cv.id}>
+                  {cv.label}
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
+
+        {/* Inline Acting Tags Palette */}
+        <div className="flex flex-wrap gap-1.5">
+          {INLINE_ACTING_TAGS.map((tag) => (
+            <button
+              key={tag}
+              type="button"
+              onClick={() => setText((prev) => `${prev} ${tag}`.trim())}
+              className="rounded bg-slate-800 hover:bg-slate-700 px-2 py-0.5 text-[11px] font-mono text-sky-300 border border-slate-700 cursor-pointer"
+            >
+              {tag}
+            </button>
+          ))}
+        </div>
+
+        <textarea
+          data-testid="input-tts-text"
+          rows={4}
+          maxLength={100000}
+          value={text}
+          onChange={(e) => setText(e.target.value)}
+          className="w-full rounded-lg border border-slate-700 bg-slate-950 p-3 text-slate-100"
+        />
+
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-3">
+            <select
+              aria-label="DSP Audio Filter"
+              value={filterPreset}
+              onChange={(e) => setFilterPreset(e.target.value as typeof filterPreset)}
+              className="rounded border border-slate-700 bg-slate-950 px-2 py-1 text-white"
+            >
+              <option value="none">DSP: Clean Studio</option>
+              <option value="podcast_warm">DSP: Podcast Warm</option>
+              <option value="radio">DSP: Broadcast Radio</option>
+              <option value="telephone">DSP: Telephone</option>
+            </select>
+            <label className="flex items-center gap-1.5 text-slate-300">
+              <input type="checkbox" checked={signC2pa} onChange={(e) => setSignC2pa(e.target.checked)} />
+              Sign C2PA Provenance
+            </label>
+          </div>
+          <button
+            type="button"
+            data-testid="btn-synthesize-tts"
+            onClick={handleSynthesize}
+            className="rounded-lg bg-sky-600 hover:bg-sky-500 px-4 py-2 font-bold text-white cursor-pointer"
+          >
+            Synthesize Speech
+          </button>
+        </div>
+
+        {synthMeta && (
+          <p data-testid="tts-synth-meta" className="text-emerald-400">
+            {synthMeta}
+          </p>
+        )}
+        {audioDataUrl && <audio data-testid="tts-audio-player" controls src={audioDataUrl} className="w-full" />}
+      </div>
+
+      {/* Right Column: Dynamic Polymorphic Param Controls + Voice Lab Clone/Remix */}
+      <div className="lg:col-span-5 space-y-4">
+        <div
+          data-testid="polymorphic-param-panel"
+          data-family={schemaDescriptor.family}
+          className="rounded-xl border border-slate-700/60 bg-slate-900/70 p-4 space-y-3"
+        >
+          <h4 className="text-sm font-bold text-white">
+            Dynamic Model Controls (`{schemaDescriptor.family}` — {schemaDescriptor.fields.length} valid fields)
+          </h4>
+          {schemaDescriptor.fields.map((field) => (
+            <div key={field.key} data-testid={`param-field-${field.key}`} className="space-y-1">
+              <div className="flex justify-between text-slate-300">
+                <span>{field.label}</span>
+                <span className="font-mono text-sky-400">{String(fieldValues[field.key] ?? field.defaultValue)}</span>
+              </div>
+              {field.type === 'slider' && (
+                <input
+                  type="range"
+                  min={field.min}
+                  max={field.max}
+                  step={field.step}
+                  value={Number(fieldValues[field.key] ?? field.defaultValue)}
+                  onChange={(e) => setFieldValues((prev) => ({ ...prev, [field.key]: Number(e.target.value) }))}
+                  className="w-full"
+                />
+              )}
+              {field.type === 'boolean' && (
+                <input
+                  type="checkbox"
+                  checked={Boolean(fieldValues[field.key] ?? field.defaultValue)}
+                  onChange={(e) => setFieldValues((prev) => ({ ...prev, [field.key]: e.target.checked }))}
+                />
+              )}
+              {field.type === 'text' && (
+                <input
+                  aria-label={field.label}
+                  value={String(fieldValues[field.key] ?? field.defaultValue)}
+                  onChange={(e) => setFieldValues((prev) => ({ ...prev, [field.key]: e.target.value }))}
+                  placeholder="e.g. Speak with calm authoritative warmth"
+                  className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-white"
+                />
+              )}
+            </div>
+          ))}
+        </div>
+
+        <div className="rounded-xl border border-slate-700/60 bg-slate-900/70 p-4 space-y-3">
+          <h4 className="text-sm font-bold text-white">Voice Lab — Instant Clone &amp; Stateful Remix</h4>
+          <div className="flex gap-2">
+            <input
+              data-testid="input-clone-voice-name"
+              placeholder="New Cloned Voice Name"
+              value={cloneName}
+              onChange={(e) => setCloneName(e.target.value)}
+              className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-white"
+            />
+            <button
+              type="button"
+              data-testid="btn-clone-voice"
+              onClick={handleInstantClone}
+              className="shrink-0 rounded bg-emerald-600 px-3 py-1.5 font-bold text-white cursor-pointer"
+            >
+              Clone
+            </button>
+          </div>
+          <div className="flex gap-2">
+            <input
+              data-testid="input-remix-prompt"
+              value={remixPrompt}
+              onChange={(e) => setRemixPrompt(e.target.value)}
+              className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-white"
+            />
+            <button
+              type="button"
+              data-testid="btn-remix-voice"
+              onClick={handleRemixVoice}
+              className="shrink-0 rounded bg-violet-600 px-3 py-1.5 font-bold text-white cursor-pointer"
+            >
+              Remix
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export function AgentsFlowsScribeAndAudioPanel() {
+  // Directed-Graph Conversational Agent (Web, Widget, LiveKit, SIP, WhatsApp — NO Twilio)
+  const [agentName, setAgentName] = useState('Nexa Sovereign Support Concierge');
+  const [selectedChannels, setSelectedChannels] = useState<string[]>(['web', 'widget', 'livekit', 'sip_uri', 'whatsapp_cloud']);
+  const [sipUri, setSipUri] = useState('sips:concierge@sip.nexaspeech.local');
+  const [agentEvalStatus, setAgentEvalStatus] = useState('');
+
+  // Scribe STT PII Redaction
+  const [scribeInput, setScribeInput] = useState('Call 415-555-0199 or email security@nexaspeech.com with SSN 123-45-6789.');
+  const [scribeOutput, setScribeOutput] = useState('');
+
+  // Audiobook ACX & Music C2PA
+  const [audiobookStatus, setAudiobookStatus] = useState('');
+  const [musicC2paHash, setMusicC2paHash] = useState('');
+
+  const createAndEvaluateAgent = async () => {
+    const created = await studioApi<{ agent_id: string }>('/api/v1/agents/workflows', {
+      method: 'POST',
+      body: {
+        name: agentName,
+        nodes: [
+          { id: 'n_start', type: 'start', label: 'Entry Greeting' },
+          { id: 'n_persona', type: 'persona', label: 'Concierge LLM + Aria v4', voice_id: 'voice_aria_v4' },
+          { id: 'n_rag', type: 'rag_lookup', label: 'Docs Knowledge Base' },
+        ],
+        edges: [
+          { id: 'e1', source: 'n_start', target: 'n_persona' },
+          { id: 'e2', source: 'n_persona', target: 'n_rag' },
+        ],
+        channels: selectedChannels,
+        sip_trunk_uri: sipUri,
+        evaluation_suite: [
+          {
+            scenario_id: 'eval_1',
+            name: 'Omnichannel Greeting Accuracy',
+            user_utterances: ['Hello, help me configure 4K avatar rendering'],
+          },
+        ],
+      },
+    });
+    if (!created.ok || !created.data) {
+      setAgentEvalStatus(created.error?.message || 'Failed to create agent');
+      return;
+    }
+    const evalRes = await studioApi<{ passed: number; total: number }>(
+      `/api/v1/agents/${created.data.agent_id}/evaluate`,
+      { method: 'POST' }
+    );
+    if (evalRes.ok && evalRes.data) {
+      setAgentEvalStatus(
+        `Agent ${created.data.agent_id} deployed (${selectedChannels.join(', ')}) · Evaluation Suite: ${evalRes.data.passed}/${evalRes.data.total} PASSED`
+      );
+    }
+  };
+
+  const runScribe = async () => {
+    const res = await studioApi<{ transcript: string; entities_redacted: number }>('/api/v1/scribe/transcribe', {
+      method: 'POST',
+      body: { simulated_audio_text: scribeInput, entity_redaction: true, keyterms: ['NexaSpeech'] },
+    });
+    if (res.ok && res.data) {
+      setScribeOutput(`${res.data.transcript} (${res.data.entities_redacted} PII entities redacted)`);
+    }
+  };
+
+  const runAudiobookAndMusic = async () => {
+    const ab = await studioApi<{ project_id: string; auto_assigned_cast: string[] }>('/api/v1/audiobooks/projects', {
+      method: 'POST',
+      body: { title: 'The Sovereign AI Era' },
+    });
+    if (ab.ok && ab.data) {
+      setAudiobookStatus(`Audiobook ${ab.data.project_id} cast (${ab.data.auto_assigned_cast.join(', ')}) · ACX -20 dB RMS / -3 dBTP ready`);
+    }
+    const mus = await studioApi<{ c2paManifest?: { asset_sha256: string } }>('/api/v1/music/generate', {
+      method: 'POST',
+      body: { sign_with_c2pa: true },
+    });
+    if (mus.ok && mus.data?.c2paManifest) {
+      setMusicC2paHash(`C2PA Signed Music SHA-256: ${mus.data.c2paManifest.asset_sha256.slice(0, 20)}…`);
+    }
+  };
+
+  return (
+    <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 text-xs">
+      {/* Directed-Graph Conversational Agents */}
+      <div className="rounded-xl border border-slate-700/60 bg-slate-900/70 p-4 space-y-3">
+        <h3 className="text-sm font-bold text-white">Directed-Graph Conversational Agents (Web / Widget / LiveKit / SIP / WhatsApp)</h3>
+        <input
+          data-testid="input-agent-name"
+          value={agentName}
+          onChange={(e) => setAgentName(e.target.value)}
+          className="w-full rounded border border-slate-700 bg-slate-950 px-3 py-1.5 text-white"
+        />
+        <div className="flex flex-wrap gap-2">
+          {AGENT_DEPLOY_CHANNELS.map((ch) => (
+            <label key={ch} className="flex items-center gap-1 rounded bg-slate-800 px-2 py-1 text-slate-200">
+              <input
+                type="checkbox"
+                checked={selectedChannels.includes(ch)}
+                onChange={(e) =>
+                  setSelectedChannels((prev) =>
+                    e.target.checked ? [...prev, ch] : prev.filter((item) => item !== ch)
+                  )
+                }
+              />
+              {ch}
+            </label>
+          ))}
+        </div>
+        <input
+          aria-label="SIP Trunk URI"
+          value={sipUri}
+          onChange={(e) => setSipUri(e.target.value)}
+          className="w-full rounded border border-slate-700 bg-slate-950 px-3 py-1.5 text-white font-mono"
+        />
+        <button
+          type="button"
+          data-testid="btn-deploy-eval-agent"
+          onClick={createAndEvaluateAgent}
+          className="rounded-lg bg-sky-600 hover:bg-sky-500 px-4 py-2 font-bold text-white cursor-pointer"
+        >
+          Build Node Graph &amp; Run Evaluation Suite
+        </button>
+        {agentEvalStatus && (
+          <p data-testid="agent-eval-status" className="text-emerald-400">
+            {agentEvalStatus}
+          </p>
+        )}
+      </div>
+
+      {/* Scribe STT + Long-Form Audiobook ACX + Music C2PA */}
+      <div className="space-y-4">
+        <div className="rounded-xl border border-slate-700/60 bg-slate-900/70 p-4 space-y-2">
+          <h3 className="text-sm font-bold text-white">Scribe STT — Speaker Diarization &amp; PII/PHI Redaction</h3>
+          <input
+            value={scribeInput}
+            onChange={(e) => setScribeInput(e.target.value)}
+            className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-white"
+          />
+          <button
+            type="button"
+            onClick={runScribe}
+            className="rounded bg-emerald-600 px-3 py-1.5 font-bold text-white cursor-pointer"
+          >
+            Transcribe &amp; Redact PII
+          </button>
+          {scribeOutput && <p className="font-mono text-amber-300">{scribeOutput}</p>}
+        </div>
+
+        <div className="rounded-xl border border-slate-700/60 bg-slate-900/70 p-4 space-y-2">
+          <h3 className="text-sm font-bold text-white">Audiobook ACX Mastering, Music C2PA &amp; Multimodal Flows</h3>
+          <button
+            type="button"
+            onClick={runAudiobookAndMusic}
+            className="rounded bg-violet-600 px-3 py-1.5 font-bold text-white cursor-pointer"
+          >
+            Auto-Assign Voices, Master ACX &amp; Sign Music C2PA
+          </button>
+          {audiobookStatus && <p className="text-sky-300">{audiobookStatus}</p>}
+          {musicC2paHash && <p className="text-emerald-400 font-mono">{musicC2paHash}</p>}
+        </div>
+      </div>
+    </div>
+  );
+}

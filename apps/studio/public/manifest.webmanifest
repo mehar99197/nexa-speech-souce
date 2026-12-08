@@ -1,0 +1,9 @@
+{
+  "name": "NexaSpeech Studio",
+  "short_name": "NexaSpeech",
+  "start_url": "/app/",
+  "display": "standalone",
+  "background_color": "#090d16",
+  "theme_color": "#0284c7",
+  "description": "Sovereign AI Avatar, Video, Expressive Voice & Conversational Agent Studio"
+}

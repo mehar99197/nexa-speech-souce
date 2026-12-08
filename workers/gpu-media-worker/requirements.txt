@@ -1,0 +1,10 @@
+fastapi>=0.115.0
+httpx>=0.28.0
+numpy>=2.0.0
+scipy>=1.14.0
+pydantic>=2.10.0
+pytest>=8.3.0
+# Production CUDA GPU weights (installed on GPU image build / model mount):
+# torch>=2.5.0
+# faster-whisper>=1.1.0
+# demucs>=4.0.1

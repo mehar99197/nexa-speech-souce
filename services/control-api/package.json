@@ -1,0 +1,28 @@
+{
+  "name": "@nexaspeech/control-api",
+  "version": "1.0.0",
+  "private": true,
+  "description": "NexaSpeech Hostinger-safe Control Plane, Multimodal AI Router & MariaDB 11.8 Lease Engine",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "UV_THREADPOOL_SIZE=2 node src/server.js",
+    "dev": "UV_THREADPOOL_SIZE=2 node --watch src/server.js",
+    "test": "UV_THREADPOOL_SIZE=2 node --test --test-concurrency=1 test/*.test.js",
+    "license:keygen": "node src/scripts/generateLicenseKeypair.js",
+    "migrate": "node src/scripts/migrate.js"
+  },
+  "dependencies": {
+    "@nexaspeech/shared-contract": "workspace:*",
+    "bcryptjs": "^2.4.3",
+    "cookie-parser": "^1.4.7",
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "express-rate-limit": "^7.5.0",
+    "helmet": "^8.0.0",
+    "jsonwebtoken": "^9.0.2",
+    "morgan": "^1.10.0",
+    "mysql2": "^3.12.0",
+    "zod": "^3.24.2"
+  }
+}

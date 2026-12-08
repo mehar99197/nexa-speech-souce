@@ -1,0 +1,26 @@
+[package]
+name = "nexaspeech"
+version = "1.0.0"
+description = "NexaSpeech Studio Tauri v2 Desktop Core — Ed25519 License Guard, Local AI & FFmpeg 4K Compositor"
+edition = "2021"
+
+[lib]
+name = "nexaspeech_core"
+path = "src/lib.rs"
+
+[[bin]]
+name = "nexaspeech"
+path = "src/main.rs"
+
+[features]
+default = []
+tauri-runtime = ["dep:tauri"]
+
+[dependencies]
+base64 = "0.22"
+ed25519-dalek = "2.1"
+hex = "0.4"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+tauri = { version = "2.2", optional = true }

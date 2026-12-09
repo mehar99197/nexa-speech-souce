@@ -69,11 +69,42 @@ function escapeXml(raw: string): string {
 // state identity, so callers must not mutate a returned state.
 // ---------------------------------------------------------------------------
 
+/**
+ * Arithmetic byte estimate for a computed frame state, used for seek-cache
+ * cap accounting. The old accounting ran `JSON.stringify(state).length * 2`
+ * on EVERY cache set — measured 4.1 µs (L1, 884 B state) / 26 µs (L8,
+ * 6,975 B state), i.e. ~50–60% of the whole cold-seek cost (overnight
+ * performance exploration B6/H12). This sums the same ingredients
+ * arithmetically in O(visible words): string lengths x2 (UTF-16) plus a
+ * fixed per-field JSON overhead per word/layer, calibrated so the estimate
+ * stays within ~0.5x–2x of the true JSON size (see perf test). The cap
+ * logic is unchanged; only the measurement got cheaper.
+ */
+export function estimateSeekStateBytes(state: ComputedFrameState): number {
+  let bytes = 120; // frameIdx/fps/timeMs keys + braces, JSON overhead
+  for (const layer of state.activeLayerStates) {
+    bytes += 220; // layer object keys, entranceProgress, template ref overhead
+    bytes += layer.layer_id.length * 2;
+    bytes += layer.highlightColor.length * 2;
+    // The state embeds the WHOLE template object (id, kind, label,
+    // colours, font, anchors, animation), not just its id — ~650 B of
+    // JSON per layer at current template shapes.
+    bytes += 650 + layer.template.id.length * 2;
+    if (layer.title) bytes += layer.title.length * 2;
+    if (layer.subtitle) bytes += layer.subtitle.length * 2;
+    for (const w of layer.visibleWords) {
+      // word + script_id strings (UTF-16) + per-word JSON overhead for
+      // isActive/isPast/scale/opacity keys and punctuation (~80 B).
+      bytes += w.word.length * 2 + w.script_id.length * 2 + 80;
+    }
+  }
+  return bytes;
+}
+
 const seekCache = new LruCache<ComputedFrameState>({
   maxEntries: DEFAULT_FRAME_CACHE_MAX_ENTRIES,
   maxBytes: DEFAULT_FRAME_CACHE_MAX_BYTES,
-  byteSize: (state) =>
-    JSON.stringify(state).length * 2, // UTF-16 estimate; only used for cap accounting
+  byteSize: (state) => estimateSeekStateBytes(state as ComputedFrameState),
 });
 
 /** Monotonic ids for word arrays, so cache keys stay O(1) to build. */

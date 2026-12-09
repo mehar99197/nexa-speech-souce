@@ -43,10 +43,18 @@ const User = {
        VALUES (?, ?, ?, ?, ?, 1, 0, ?, ?)`,
       [cleanEmail, passwordHash, String(name || cleanEmail.split('@')[0]).trim(), role, plan, now, now]
     );
-    // Grant initial starter ledger balance so Phases 1 & 2 work out of the box without Stripe paywalls
+    // SECURITY (round 2, N-10 — Sybil / free-grant abuse): the instant grant
+    // is now 25,000 units, not 250,000. There is still NO email verification
+    // (email_verified is set to 1 at registration) and no Turnstile, so an
+    // attacker can still farm accounts — the smaller grant only raises the
+    // cost 10x; it does not close the hole. The honest fix is email
+    // verification before granting + Turnstile on register (see
+    // SECURITY-REVIEW.md residuals). Deliberately NOT building a fake
+    // verification flow: a "verified" flag nobody checks is worse than an
+    // honest unverified one. Registration stays rate-limited at 5/hr/IP.
     await db.insert(
       `INSERT INTO ai_usage_ledger (user_id, entry_type, modality, units, note, created_at)
-       VALUES (?, 'admin_grant', 'all', 250000, 'Initial NexaSpeech Studio workspace grant', ?)`,
+       VALUES (?, 'admin_grant', 'all', 25000, 'Initial NexaSpeech Studio workspace grant', ?)`,
       [id, now]
     );
     return User.findById(id);
@@ -60,6 +68,24 @@ const User = {
   async completeOnboarding(userId) {
     const now = new Date().toISOString();
     await db.execute('UPDATE users SET onboarding_completed = 1, updated_at = ? WHERE id = ?', [now, Number(userId)]);
+    return User.findById(userId);
+  },
+
+  async changePassword(userId, newPlainPassword) {
+    const passwordHash = await bcrypt.hash(String(newPlainPassword), 10);
+    const now = new Date().toISOString();
+    await db.execute('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?', [
+      passwordHash,
+      now,
+      Number(userId),
+    ]);
+    return User.findById(userId);
+  },
+
+  async setPassword(userId, plainPassword) {
+    const now = new Date().toISOString();
+    const passwordHash = await bcrypt.hash(String(plainPassword), 10);
+    await db.execute('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?', [passwordHash, now, Number(userId)]);
     return User.findById(userId);
   },
 

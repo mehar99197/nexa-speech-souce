@@ -15,10 +15,11 @@ test.describe('NexaSpeech & NexaSpeech Studio — Full Multimodal E2E Verificati
     await page.getByTestId('pg-btn-run-tts').click();
     await expect(page.getByTestId('pg-tts-output')).toContainText('C2PA Provenance SHA-256');
 
-    // Run Zero-Signup Local Stem Isolator
+    // Run Zero-Signup Local Stem Isolator (honest simulated demo — no audio is uploaded or separated)
     await page.getByTestId('pg-tab-stem').click();
     await page.getByTestId('pg-btn-run-stem').click();
-    await expect(page.getByTestId('zero-signup-playground')).toContainText('25%-Compute Single-Stem iSTFT Completed');
+    await expect(page.getByTestId('pg-stem-status')).toContainText('Demo — synthetic 4-sample illustration only');
+    await expect(page.getByTestId('zero-signup-playground')).toContainText('Demo — synthetic 4-sample illustration only');
 
     // Register a new creator account
     await page.getByTestId('nav-sign-in').click();
@@ -70,7 +71,10 @@ test.describe('NexaSpeech & NexaSpeech Studio — Full Multimodal E2E Verificati
     const twinOptionValue = await avatarSelect.locator('option', { hasText: 'E2E Human Twin' }).getAttribute('value');
     expect(twinOptionValue).toBeTruthy();
     await avatarSelect.selectOption(twinOptionValue!);
+    // Render is quote-first: the generate button opens a confirm sheet.
     await page.getByTestId('btn-generate-4k-video').click();
+    await expect(page.getByTestId('studio-render-confirm')).toBeVisible();
+    await page.getByTestId('btn-confirm-render').click();
     await expect(page.getByTestId('studio-render-error')).toContainText('CONSENT_REQUIRED');
 
     // Submit spoken AI Consent Video in Studio
@@ -89,11 +93,16 @@ test.describe('NexaSpeech & NexaSpeech Studio — Full Multimodal E2E Verificati
     // Staff moderator approves the Digital Twin consent
     await adminPage.getByTestId(`btn-approve-consent-${twinOptionValue}`).click();
 
-    // Staff moderator attempts `/root` provider creation -> MUST receive 403 FORBIDDEN!
-    await adminPage.getByTestId('nav-root_providers').click();
-    await adminPage.getByTestId('input-provider-name').fill('Unauthorized Staff Provider');
-    await adminPage.getByTestId('btn-add-provider').click();
-    await expect(adminPage.getByTestId('root-denied-alert')).toContainText('403 FORBIDDEN');
+    // Staff moderator attempts `/root` provider creation -> MUST be blocked.
+    // Root sections are hidden from admin-realm users in the UI, so the 403
+    // is verified at the API boundary instead (same realm isolation, honest UI).
+    await expect(adminPage.getByTestId('nav-root_providers')).toHaveCount(0);
+    const adminToken = await adminPage.evaluate(() => localStorage.getItem('nexaspeech_control_token'));
+    const rootAttempt = await request.post('/api/root/ai-providers', {
+      headers: { Authorization: `Bearer ${adminToken}` },
+      data: { name: 'Unauthorized Staff Provider', modality: 'tts', driver: 'openai', baseUrl: 'https://example.invalid', apiKey: 'sk_test', priority: 1, enabled: true, models: [] },
+    });
+    expect(rootAttempt.status()).toBe(403);
 
     // Log out Staff and sign in as Creator `/root` to hot-swap active TTS provider!
     await adminPage.getByTestId('admin-btn-logout').click();
@@ -112,6 +121,8 @@ test.describe('NexaSpeech & NexaSpeech Studio — Full Multimodal E2E Verificati
     await page.getByTestId('tab-studio_v4').click();
     await page.getByTestId('select-studio-avatar').selectOption(twinOptionValue!);
     await page.getByTestId('btn-generate-4k-video').click();
+    await expect(page.getByTestId('studio-render-confirm')).toBeVisible();
+    await page.getByTestId('btn-confirm-render').click();
     await expect(page.getByTestId('studio-job-banner')).toContainText('Job job_');
 
     // =========================================================================
@@ -139,18 +150,20 @@ test.describe('NexaSpeech & NexaSpeech Studio — Full Multimodal E2E Verificati
     // Directed-Graph Conversational Agent (Web/Widget/LiveKit/SIP/WhatsApp — zero Twilio) + Evaluation Suite
     await page.getByTestId('tab-agents_scribe_music').click();
     await page.getByTestId('btn-deploy-eval-agent').click();
-    await expect(page.getByTestId('agent-eval-status')).toContainText('Evaluation Suite: 1/1 PASSED');
+    // Honest label: evaluation scoring is a server stub, not a measured result.
+    await expect(page.getByTestId('agent-eval-status')).toContainText('Server-reported evaluation:');
 
     // =========================================================================
     // 4. P3 SPEECHMA FLOW: Run #1 Cloud + Idle Prefetch -> Run #2 Local 25% iSTFT & Privacy Vault ZIP
     // =========================================================================
     await page.getByTestId('tab-device_ai_vault').click();
     await page.getByTestId('btn-run-device-ai').click();
-    await expect(page.getByTestId('device-ai-log')).toContainText('executedOn=cloud_first_run (idlePrefetch=true)');
+    await expect(page.getByTestId('device-ai-log')).toContainText('Demo self-test #1: executedOn=');
+    await expect(page.getByTestId('device-ai-log')).toContainText('synthetic 4-sample subtraction only');
 
-    // Second pass uses warmed CacheStorage ONNX weights locally!
+    // Second pass re-runs the labelled synthetic self-test (real device probe decides the route).
     await page.getByTestId('btn-run-device-ai').click();
-    await expect(page.getByTestId('device-ai-log')).toContainText('executedOn=local_device_ai');
+    await expect(page.getByTestId('device-ai-log')).toContainText('Demo self-test #2: executedOn=');
 
     // Export Privacy Vault bulk .ZIP
     await page.getByTestId('btn-export-vault-zip').click();

@@ -10,6 +10,7 @@ const UsageLedger = require('../models/UsageLedger');
 const RenderJobQueue = require('../models/RenderJobQueue');
 const User = require('../models/User');
 const { requireAdmin, requireRoot } = require('../middleware/adminAuth');
+const { adminLimiter } = require('../middleware/rateLimits');
 const { ok, fail, asyncHandler } = require('../utils/respond');
 
 async function recordAudit(req, action, targetType = null, targetId = null, details = null) {
@@ -33,6 +34,9 @@ async function recordAudit(req, action, targetType = null, targetId = null, deta
 // STAFF `/api/admin/*` ROUTER
 // ============================================================================
 const adminRouter = express.Router();
+// SECURITY (round 2, N-20): admin/root routes get their own limiter on top
+// of the global one, so token guessing is capped even after login.
+adminRouter.use(adminLimiter);
 adminRouter.use(requireAdmin);
 
 adminRouter.get(
@@ -104,12 +108,28 @@ adminRouter.post(
 adminRouter.post(
   '/consents/:avatarId/reject',
   asyncHandler(async (req, res) => {
+    // SECURITY (round 2, N-06): reject mirrors approve — it requires an
+    // existing `pending_review` verification. Previously reject had NO
+    // state check at all: an admin could un-approve an approved twin (DoS
+    // on a creator's twin) or "reject" a twin that never submitted consent,
+    // and a missing avatar still returned 200 "rejected".
+    const verification = await db.queryOne(
+      "SELECT id, status FROM consent_verifications WHERE avatar_id = ?",
+      [req.params.avatarId]
+    );
+    if (!verification) {
+      return fail(res, 'CONSENT_NOT_SUBMITTED', 'No AI consent video has been submitted for this avatar twin', 422);
+    }
+    if (verification.status !== 'pending_review') {
+      return fail(res, 'CONSENT_ALREADY_REVIEWED', `Consent verification is already ${verification.status}`, 409);
+    }
     const now = new Date().toISOString();
     const reason = String(req.body?.reason || 'Identity or consent phrase unclear').slice(0, 400);
-    await db.execute(
+    const upd = await db.execute(
       `UPDATE avatar_twins SET consent_status = 'rejected', updated_at = ? WHERE id = ?`,
       [now, req.params.avatarId]
     );
+    if (!upd.affectedRows) return fail(res, 'NOT_FOUND', 'Avatar twin not found', 404);
     await db.execute(
       `UPDATE consent_verifications SET status = 'rejected', reviewed_by = ?, review_reason = ?, reviewed_at = ? WHERE avatar_id = ?`,
       [req.admin.id, reason, now, req.params.avatarId]
@@ -151,14 +171,46 @@ adminRouter.post(
 adminRouter.post(
   '/jobs/:id/refund',
   asyncHandler(async (req, res) => {
+    const job = await db.queryOne('SELECT status FROM render_jobs WHERE id = ?', [req.params.id]);
+    if (!job) return fail(res, 'NOT_FOUND', 'Job not found', 404);
+    if (job.status === 'completed') {
+      return fail(res, 'JOB_ALREADY_COMPLETED', 'Completed jobs cannot be refunded via fail path; all scenes already settled', 409);
+    }
     const outcome = await RenderJobQueue.failFromScene({
       jobId: req.params.id,
       failedSceneIdx: 0,
       errorMessage: 'Admin manual cancellation & full unrendered refund',
     });
     if (!outcome) return fail(res, 'NOT_FOUND', 'Job not found', 404);
+    // SECURITY (round 2, N-02/P1-01): a completed job no longer flips to
+    // `partial_failed` with a 0 refund — terminal jobs refuse with 409.
+    if (outcome === 'JOB_NOT_ACTIVE') {
+      return fail(res, 'JOB_NOT_ACTIVE', 'Job is already completed or cancelled; nothing left to refund', 409);
+    }
     await recordAudit(req, 'job.refund', 'render_job', req.params.id, outcome);
     return ok(res, outcome);
+  })
+);
+
+// Admin session revocation (overnight backend, Phase 2): wires the
+// previously dead-code `User.revokeSessions` to a real endpoint — bumps
+// token_version (kills access/admin JWTs), revokes refresh families and
+// device tokens for the target user.
+adminRouter.post(
+  '/users/:id/revoke-sessions',
+  asyncHandler(async (req, res) => {
+    const targetId = Number(req.params.id);
+    const target = await User.findById(targetId);
+    if (!target) return fail(res, 'NOT_FOUND', 'User not found', 404);
+    await User.revokeSessions(targetId);
+    const RefreshToken = require('../models/RefreshToken');
+    await RefreshToken.revokeAllForUser(targetId);
+    await db.execute(
+      "UPDATE device_tokens SET revoked_at = ?, revoked_reason = 'admin_revoked' WHERE user_id = ? AND revoked_at IS NULL",
+      [new Date().toISOString(), targetId]
+    );
+    await recordAudit(req, 'user.revoke_sessions', 'user', targetId, { email: target.email });
+    return ok(res, { revoked: true, userId: targetId });
   })
 );
 
@@ -203,6 +255,24 @@ adminRouter.get(
   asyncHandler(async (req, res) => {
     const rows = await db.query('SELECT id, email, name, role, plan, banned, created_at FROM users ORDER BY id DESC LIMIT 200');
     return ok(res, { users: rows });
+  })
+);
+
+// SECURITY (round 2, N-11): admin-forced session revocation. Bumps the
+// target user's token_version (kills access/admin/root JWTs and licence
+// tokens minted after this change) and revokes all their paired device
+// tokens. Audited. A compromised account can be locked out of every live
+// session without rotating the global secrets.
+adminRouter.post(
+  '/users/:id/revoke-sessions',
+  asyncHandler(async (req, res) => {
+    const target = await User.findById(Number(req.params.id));
+    if (!target) return fail(res, 'NOT_FOUND', 'User not found', 404);
+    await User.revokeSessions(target.id);
+    const DeviceAuth = require('../models/DeviceAuth');
+    const devicesRevoked = await DeviceAuth.revokeAllForUser(target.id, 'admin_revoked');
+    await recordAudit(req, 'user.revoke_sessions', 'user', target.id, { devicesRevoked });
+    return ok(res, { user_id: target.id, sessionsRevoked: true, devicesRevoked });
   })
 );
 
@@ -280,6 +350,7 @@ adminRouter.get(
 // CREATOR-ONLY `/api/root/*` ROUTER (Staff `/admin` tokens ALWAYS rejected 403)
 // ============================================================================
 const rootRouter = express.Router();
+rootRouter.use(adminLimiter);
 rootRouter.use(requireRoot);
 
 rootRouter.get(
@@ -351,6 +422,23 @@ rootRouter.post(
     if (!provider) return fail(res, 'NOT_FOUND', 'Provider not found', 404);
     await AiProvider.recordOutcome(provider.id, true, 'Health probe OK (latency 18ms)');
     return ok(res, { provider: await AiProvider.get(provider.id), ok: true });
+  })
+);
+
+// HeyGen dispatch reconciliation (overnight backend, Phase 2): polls the
+// upstream video status for one heygen_async job and checkpoints /
+// completes / fails it accordingly. Until a server-side ticker exists,
+// operators trigger this manually per job.
+rootRouter.post(
+  '/heygen/reconcile',
+  asyncHandler(async (req, res) => {
+    const jobId = String(req.body?.jobId || req.body?.job_id || '');
+    if (!jobId) return fail(res, 'VALIDATION_ERROR', 'jobId is required', 400);
+    const aiRouter = require('../services/aiRouter');
+    const result = await aiRouter.reconcileHeygenJob(jobId);
+    if (!result) return fail(res, 'NOT_FOUND', 'Job not found', 404);
+    await recordAudit(req, 'root.heygen.reconcile', 'render_job', jobId, result);
+    return ok(res, result);
   })
 );
 

@@ -9,6 +9,7 @@ import {
   renderFrameToSvg,
   clearSeekCache,
   seekCacheStats,
+  estimateSeekStateBytes,
   createTimelineIndex,
   findActiveWordIndex,
   findLastStartedIndex,
@@ -259,4 +260,58 @@ test('dialogue scheduler: estimated durations and the 100k / 200-turn caps', () 
     { turn_id: `t${i}`, voice_id: 'v1', text: 'x'.repeat(10000) }
   )));
   assert.equal(ok.totalChars, MAX_DIALOGUE_TOTAL_CHARS);
+});
+
+test('dialogue scheduler: estimateTurnDurationMs does not stack-overflow at 130k+ words', () => {
+  // Overnight performance exploration C3: Math.min(...130k args) threw
+  // RangeError at ~125k-130k words. The iterative version must not.
+  for (const n of [130_000, 200_000]) {
+    const words = [];
+    for (let i = 0; i < n; i += 1) {
+      words.push({ word: 'w', script_id: `w${i}`, start_ms: i * 250, end_ms: (i + 1) * 250 });
+    }
+    assert.equal(estimateTurnDurationMs('x', words), n * 250);
+  }
+  // Unsorted / overlapping words: min start to max end, same as before.
+  assert.equal(estimateTurnDurationMs('x', [
+    { word: 'b', script_id: 'b', start_ms: 500, end_ms: 900 },
+    { word: 'a', script_id: 'a', start_ms: 0, end_ms: 400 },
+  ]), 900);
+});
+
+test('seek-cache byte accounting is arithmetic and stays within 0.4x-2x of the JSON size', () => {
+  const words = makeWords(20000);
+  for (const layerCount of [1, 8]) {
+    clearSeekCache();
+    const layers = Array.from({ length: layerCount }, (_, i) => (
+      { layer_id: `l${i}`, template_id: CAPTION_TEMPLATES[i % CAPTION_TEMPLATES.length].id }
+    ));
+    const state = seekToFrame({ frameIdx: 100, fps: 60, words, layers });
+    const actual = JSON.stringify(state).length * 2;
+    const estimated = estimateSeekStateBytes(state);
+    assert.ok(estimated >= 0.4 * actual && estimated <= 2 * actual,
+      `L${layerCount}: estimate ${estimated} vs actual JSON ${actual}`);
+    // The live cache must account with the same estimate (no JSON.stringify
+    // per set anymore): bytesUsed after one cached seek matches it.
+    const stats = seekCacheStats();
+    assert.equal(stats.entries, 1);
+    assert.equal(stats.bytesUsed, estimated);
+  }
+});
+
+test('seekToFrame: 60 seconds of 60fps cold seeks over 20k words stays fast at 8 layers', () => {
+  const words = makeWords(20000);
+  const layers8 = Array.from({ length: 8 }, (_, i) => (
+    { layer_id: `l${i}`, template_id: CAPTION_TEMPLATES[i % CAPTION_TEMPLATES.length].id }
+  ));
+  clearSeekCache();
+  const start = performance.now();
+  for (let i = 0; i < 3600; i += 1) {
+    seekToFrame({ frameIdx: i, fps: 60, words, layers: layers8 });
+  }
+  const elapsedMs = performance.now() - start;
+  // Was ~154 ms before the arithmetic byte estimate (overnight B6); the
+  // estimate itself removes ~50-60% of the cold-seek cost. 150 ms is a
+  // generous guard band (median ~78 ms on this VM).
+  assert.ok(elapsedMs < 150, `8-layer cold seeks took ${elapsedMs.toFixed(1)} ms`);
 });

@@ -15,33 +15,30 @@ const db = require('../config/db');
 const config = require('../config/env');
 const aiRouter = require('../services/aiRouter');
 const RenderJobQueue = require('../models/RenderJobQueue');
+const MediaAsset = require('../models/MediaAsset');
+const s3Client = require('../services/s3Client');
+const livekit = require('../services/livekit');
+const metering = require('../services/metering');
 const { synthesizePlayableSpeechWav } = require('../adapters/edgeTtsFreeAdapter');
 const { ok, fail, asyncHandler } = require('../utils/respond');
 const { requireAuth, optionalAuth, allowQueryToken } = require('../middleware/auth');
+const { presignLimiter, playgroundLimiter } = require('../middleware/rateLimits');
+const {
+  assertAvatarUsable,
+  assertVoiceUsable,
+  assertOwnR2Key,
+} = require('../utils/consent');
 
-/**
- * SECURITY: upload-URL signatures use a purpose-separated key derived from
- * WORKER_HMAC_SECRET via HKDF (info `nexaspeech-upload-signing-v1`), never the
- * raw worker secret — a leaked upload signature must not double as worker
- * HMAC material and vice versa. NOTE: these are still STUB signatures until
- * real R2/S3 presigning lands (see SECURITY-REVIEW.md); no storage backend
- * validates them today.
- */
-function signUploadPart(r2Key, partNumber) {
-  const derived = Buffer.from(
-    crypto.hkdfSync(
-      'sha256',
-      Buffer.from(String(config.WORKER_HMAC_SECRET || ''), 'utf8'),
-      Buffer.alloc(0),
-      Buffer.from('nexaspeech-upload-signing-v1', 'utf8'),
-      32
-    )
-  );
-  return crypto
-    .createHmac('sha256', derived)
-    .update(`${r2Key}:${partNumber}`)
-    .digest('hex')
-    .slice(0, 24);
+// Consent-gate helper for routes: a consentError thrown by the utils above
+// carries its own HTTP status; anything else re-throws to the error handler.
+function consentFail(res, err) {
+  if (err && err.code && err.status) {
+    const extra = err.code === 'CONSENT_REQUIRED' && err.avatarId
+      ? { avatar_id: err.avatarId, consent_status: err.consentStatus }
+      : undefined;
+    return fail(res, err.code, err.message, err.status, extra);
+  }
+  throw err;
 }
 
 function similarityScore(expected, spoken) {
@@ -54,8 +51,13 @@ function similarityScore(expected, spoken) {
 }
 
 // ---- Zero-Signup Homepage Interactive Playground ----------------------------
+// Metering note: the playground is unauthenticated by design, so it cannot
+// hold ledger quota. It is capped instead: 600 chars + a strict per-IP
+// rate limit (see middleware/rateLimits.js playgroundLimiter). This is the
+// only unmetered synthesis surface and it is documented, not silently free.
 router.post(
   '/playground/tts',
+  playgroundLimiter,
   asyncHandler(async (req, res) => {
     const text = String(req.body?.text || '').trim();
     if (!text || text.length > 600) {
@@ -92,7 +94,17 @@ router.get(
       'SELECT * FROM voices WHERE is_public = 1 OR user_id = ? ORDER BY created_at DESC',
       [userId]
     );
-    return ok(res, { voices: rows });
+    return ok(res, {
+      // SECURITY (round 2, N-19): a voice's `sample_r2_key` points at the
+      // owner's private training sample. It is served only to the owner —
+      // everyone else gets the voice metadata without the media pointer
+      // (same projection rule as avatar twins, round-1 M7).
+      voices: rows.map((r) => {
+        if (Number(r.user_id) === Number(userId)) return r;
+        const { sample_r2_key: _sample, ...rest } = r;
+        return rest;
+      }),
+    });
   })
 );
 
@@ -105,6 +117,17 @@ router.post(
     const category = req.body?.pro === true ? 'pro_clone' : 'instant_clone';
     const voiceId = `clone-${crypto.randomUUID().slice(0, 12)}`;
     const now = new Date().toISOString();
+    // SECURITY (round 2, N-05/N-18): a clone sample must be the caller's own
+    // upload. Previously any caller-supplied `sample_r2_key` was stored —
+    // including another user's private training sample.
+    const sampleR2Key = req.body?.sample_r2_key || null;
+    if (sampleR2Key) {
+      try {
+        assertOwnR2Key(req.user.id, sampleR2Key, 'Voice clone sample');
+      } catch (err) {
+        return consentFail(res, err);
+      }
+    }
 
     await db.execute(
       `INSERT INTO voices (id, user_id, name, category, language_code, model_family, sample_r2_key, metadata_json, is_public, created_at)
@@ -115,7 +138,7 @@ router.post(
         name,
         category,
         String(req.body?.language_code || 'en'),
-        req.body?.sample_r2_key || null,
+        sampleR2Key,
         JSON.stringify({ noiseRemoved: true, description: req.body?.description || '' }),
         now,
       ]
@@ -130,6 +153,16 @@ router.post(
   asyncHandler(async (req, res) => {
     const prompt = String(req.body?.prompt || '').trim();
     if (!prompt) return fail(res, 'VALIDATION_ERROR', 'Remix prompt is required', 400);
+    // SECURITY (round 2, N-05): remix previously never even looked up the
+    // source voice — any id string was accepted as `sourceVoiceId`. A
+    // private voice may only be remixed by its owner; a public/stock voice
+    // (or a built-in voice id with no row) may be remixed by anyone.
+    try {
+      const sourceVoice = await db.queryOne('SELECT * FROM voices WHERE id = ?', [req.params.id]);
+      assertVoiceUsable(sourceVoice, req.params.id, req.user.id);
+    } catch (err) {
+      return consentFail(res, err);
+    }
     const sessionId = String(req.body?.remixing_session_id || `rmx_${crypto.randomUUID().slice(0, 10)}`);
     const remixedVoiceId = `nv-remix-${crypto.randomUUID().slice(0, 10)}`;
     const now = new Date().toISOString();
@@ -172,8 +205,24 @@ router.post(
     } catch (zodErr) {
       return fail(res, 'INVALID_VOICE_SETTINGS', zodErr.issues?.[0]?.message || zodErr.message, 400);
     }
+    // SECURITY (round 2, N-05): TTS had NO consent/ownership gate — any
+    // private cloned voice could be used by anyone who knew its id.
+    try {
+      const voiceRow = await db.queryOne('SELECT * FROM voices WHERE id = ?', [parsed.data.voice_id]);
+      assertVoiceUsable(voiceRow, parsed.data.voice_id, req.user.id);
+    } catch (err) {
+      return consentFail(res, err);
+    }
 
-    const result = await aiRouter.synthesizeTts(parsed.data);
+    // Metered: hold quota units (server-derived from text length) before
+    // synthesis; refund on upstream failure (see services/metering.js).
+    const result = await metering.chargeForWork({
+      userId: req.user.id,
+      modality: 'tts',
+      units: metering.ttsUnitsForText(parsed.data.text),
+      note: `TTS synthesize (${parsed.data.text.length} chars)`,
+      work: () => aiRouter.synthesizeTts(parsed.data),
+    });
     return ok(res, result);
   })
 );
@@ -186,18 +235,43 @@ router.post(
     if (!parsed.success) {
       return fail(res, 'VALIDATION_ERROR', parsed.error.issues[0].message, 400);
     }
-    const turnOutputs = [];
+    // SECURITY (round 2, N-05): same voice-ownership gate as /tts/synthesize,
+    // applied to every turn BEFORE any quota hold is taken.
     for (const turn of parsed.data.turns) {
-      const taggedText = `${turn.acting_tags.join(' ')} ${turn.text}`.trim();
-      const synth = await aiRouter.synthesizeTts({
-        voice_id: turn.voice_id,
-        model_id: parsed.data.model_id,
-        text: taggedText,
-        audio_effects: parsed.data.audio_effects,
-        sign_with_c2pa: parsed.data.sign_with_c2pa,
-      });
-      turnOutputs.push({ turn_id: turn.turn_id, speaker_name: turn.speaker_name, ...synth });
+      try {
+        const voiceRow = await db.queryOne('SELECT * FROM voices WHERE id = ?', [turn.voice_id]);
+        assertVoiceUsable(voiceRow, turn.voice_id, req.user.id);
+      } catch (err) {
+        return consentFail(res, err);
+      }
     }
+    // Metered once for the whole dialogue (sum of per-turn units), held
+    // before the first turn so a 200-turn dialogue cannot run unmetered.
+    const turnTexts = parsed.data.turns.map(
+      (turn) => `${turn.acting_tags.join(' ')} ${turn.text}`.trim()
+    );
+    const units = turnTexts.reduce((sum, t) => sum + metering.ttsUnitsForText(t), 0);
+    const turnOutputs = await metering.chargeForWork({
+      userId: req.user.id,
+      modality: 'tts_dialogue',
+      units,
+      note: `Dialogue synthesize (${parsed.data.turns.length} turns)`,
+      work: async () => {
+        const outputs = [];
+        for (let i = 0; i < parsed.data.turns.length; i += 1) {
+          const turn = parsed.data.turns[i];
+          const synth = await aiRouter.synthesizeTts({
+            voice_id: turn.voice_id,
+            model_id: parsed.data.model_id,
+            text: turnTexts[i],
+            audio_effects: parsed.data.audio_effects,
+            sign_with_c2pa: parsed.data.sign_with_c2pa,
+          });
+          outputs.push({ turn_id: turn.turn_id, speaker_name: turn.speaker_name, ...synth });
+        }
+        return outputs;
+      },
+    });
     return ok(res, { turns: turnOutputs, count: turnOutputs.length });
   })
 );
@@ -219,10 +293,14 @@ router.get(
       // points at their private training footage.
       avatars: rows.map((r) => {
         const own = Number(r.user_id) === Number(userId);
-        const { expected_consent_phrase: _phrase, training_media_r2_key: _media, ...rest } = r;
+        const { expected_consent_phrase: _phrase, training_media_r2_key: _media, user_id: _uid, ...rest } = r;
         return {
           ...rest,
-          ...(own ? { expected_consent_phrase: _phrase, training_media_r2_key: _media } : {}),
+          // SECURITY (round 2, N-19): owner ids are not served for other
+          // users' twins (owner enumeration). Callers that need an
+          // ownership check use `is_mine`.
+          ...(own ? { expected_consent_phrase: _phrase, training_media_r2_key: _media, user_id: _uid } : {}),
+          is_mine: own,
           looks: JSON.parse(r.looks_json || '[]'),
         };
       }),
@@ -280,9 +358,41 @@ router.post(
     }
 
     const spokenTranscript = String(req.body?.spoken_transcript || '').trim();
-    const consentVideoR2Key = String(req.body?.consent_video_r2_key || `uploads/consents/${avatar.id}.mp4`);
+    // SECURITY (round 2, N-13/N-18): the consent video must be the caller's
+    // own upload. The old default (`uploads/consents/<avatar>.mp4`) was a
+    // predictable path that was never verified to exist or belong to the
+    // caller. A supplied key outside the caller's prefix is rejected.
+    const consentVideoR2Key = String(
+      req.body?.consent_video_r2_key || `uploads/u_${req.user.id}/consents/${avatar.id}.mp4`
+    );
+    try {
+      assertOwnR2Key(req.user.id, consentVideoR2Key, 'Consent video');
+    } catch (err) {
+      return consentFail(res, err);
+    }
     const phraseScore = similarityScore(avatar.expected_consent_phrase, spokenTranscript);
-    const faceScore = Number(req.body?.face_match_score ?? 0.94);
+    // SECURITY (round 2, N-13): the face-match score is client-supplied and
+    // used to default to 0.94 — a caller could submit 0 and still pass. The
+    // score is now REQUIRED, must be a number in [0, 1], and must clear a
+    // 0.7 floor before the verification even reaches `pending_review`.
+    // This is still self-attested evidence (no server-side STT/face-match
+    // runs yet — see SECURITY-REVIEW.md O1); the floor only stops the
+    // trivially-empty submission. The response labels the verification
+    // `self_attested_unverified` so no consumer mistakes it for proof.
+    const faceScoreRaw = req.body?.face_match_score;
+    const faceScore = Number(faceScoreRaw);
+    if (faceScoreRaw === undefined || faceScoreRaw === null || !Number.isFinite(faceScore) || faceScore < 0 || faceScore > 1) {
+      return fail(res, 'VALIDATION_ERROR', 'face_match_score (0-1) is required', 400);
+    }
+    if (faceScore < 0.7) {
+      return fail(
+        res,
+        'CONSENT_FACE_MATCH_LOW',
+        'Face-match score is below the 0.7 verification floor',
+        422,
+        { face_match_score: faceScore }
+      );
+    }
 
     if (phraseScore < 0.7) {
       return fail(
@@ -322,6 +432,10 @@ router.post(
       consent_status: 'pending_review',
       phrase_match_score: phraseScore,
       face_match_score: faceScore,
+      // SECURITY (round 2, N-13): honest labelling — the transcript and
+      // face score are client-supplied; no server-side STT or face-match
+      // has verified them. An admin must still review the video.
+      verification: 'self_attested_unverified',
     });
   })
 );
@@ -459,32 +573,26 @@ router.post(
     const draft = parsed.data;
 
     // Enforce Cryptographic & Moderation Consent Gate on every human Digital Twin / Photo Avatar scene!
-    for (const sc of draft.text_draft.scenes) {
-      if (sc.avatar_id) {
-        const avatarRow = await db.queryOne('SELECT * FROM avatar_twins WHERE id = ?', [sc.avatar_id]);
-        // SECURITY (fix): fail closed on unknown avatar_id. Previously a
-        // missing row skipped the gate entirely, so any invented avatar_id
-        // rendered without consent. Only platform-seeded `stock` avatars
-        // (kind === 'stock', consent pre-approved at seed time) are exempt.
-        if (!avatarRow) {
-          return fail(
-            res,
-            'AVATAR_NOT_FOUND',
-            `Avatar '${sc.avatar_id}' does not exist; cannot verify AI consent`,
-            404,
-            { avatar_id: sc.avatar_id }
-          );
+    // SECURITY (round 2, N-05): the gate checks APPROVAL *and* OWNERSHIP.
+    // Previously any user could render anyone else's approved twin by
+    // putting its id in a draft. Stock twins (kind === 'stock') remain
+    // usable by everyone; every other twin must belong to the caller and be
+    // approved. The scene's speaker voice gets the same ownership gate.
+    try {
+      for (let idx = 0; idx < draft.text_draft.scenes.length; idx += 1) {
+        const sc = draft.text_draft.scenes[idx];
+        if (sc.avatar_id) {
+          const avatarRow = await db.queryOne('SELECT * FROM avatar_twins WHERE id = ?', [sc.avatar_id]);
+          assertAvatarUsable(avatarRow, req.user.id);
         }
-        if (avatarRow.kind !== 'stock' && avatarRow.consent_status !== 'approved') {
-          return fail(
-            res,
-            'CONSENT_REQUIRED',
-            `Human avatar '${avatarRow.name}' requires approved AI Consent Video verification before video generation (current status: ${avatarRow.consent_status})`,
-            422,
-            { avatar_id: avatarRow.id, consent_status: avatarRow.consent_status }
-          );
+        const el = draft.text_draft.script.elements[Math.min(idx, draft.text_draft.script.elements.length - 1)];
+        if (el?.speaker_voice_id) {
+          const voiceRow = await db.queryOne('SELECT * FROM voices WHERE id = ?', [el.speaker_voice_id]);
+          assertVoiceUsable(voiceRow, el.speaker_voice_id, req.user.id);
         }
       }
+    } catch (err) {
+      return consentFail(res, err);
     }
 
     const idempotencyKey = req.headers['idempotency-key'] || req.body?.idempotency_key || null;
@@ -543,6 +651,16 @@ router.post(
     const sourceR2Key = String(req.body?.source_r2_key || '').trim();
     const targetLocale = String(req.body?.target_locale || 'es-ES').trim();
     if (!sourceR2Key) return fail(res, 'VALIDATION_ERROR', 'source_r2_key is required', 400);
+    // SECURITY (round 2, N-05/N-18): translating a video is a render of a
+    // (possibly third-party) person's likeness. At minimum the source media
+    // must be the caller's own upload — referencing another user's key is
+    // rejected. Full consent verification for the people in the video is a
+    // P2 build (server STT/face-match); until then this is the gate.
+    try {
+      assertOwnR2Key(req.user.id, sourceR2Key, 'Video translate source');
+    } catch (err) {
+      return consentFail(res, err);
+    }
 
     const id = crypto.randomUUID();
     const segments = [
@@ -739,46 +857,86 @@ router.post(
   '/scribe/transcribe',
   requireAuth,
   asyncHandler(async (req, res) => {
-    const rawTranscript = String(
-      req.body?.simulated_audio_text ||
-      'Speaker 1: Reach me at founder@nexaspeech.com or 415-555-0199 regarding NexaSpeech.'
-    );
-    const redactPii = req.body?.entity_redaction !== false;
+    // Scribe is REAL STT now (overnight backend, Phase 2): audio in, a GPU
+    // worker STT job out. Typed text is NOT audio — the old
+    // `simulated_audio_text` path that "transcribed" typed text with fake
+    // word timestamps and a hardcoded SRT cue was removed. Submitting it
+    // returns 400 AUDIO_REQUIRED.
+    if (req.body?.simulated_audio_text !== undefined) {
+      return fail(
+        res,
+        'AUDIO_REQUIRED',
+        'Scribe transcribes uploaded audio only; typed-text simulation was removed. Send audio_r2_key or audio_base64.',
+        400
+      );
+    }
+    const languageCode = String(req.body?.language_code || 'en').slice(0, 10);
+    const durationMs = Number(req.body?.duration_ms || 0) || null;
     const keyterms = Array.isArray(req.body?.keyterms) ? req.body.keyterms : [];
+    const entityRedaction = req.body?.entity_redaction !== false;
 
-    let transcript = rawTranscript;
-    const entities = [];
-    if (redactPii) {
-      transcript = transcript
-        .replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, (m) => {
-          entities.push({ type: 'EMAIL', raw: m });
-          return '[REDACTED:EMAIL]';
-        })
-        .replace(/\b\d{3}[-.\s]\d{3}[-.\s]\d{4}\b/g, (m) => {
-          entities.push({ type: 'PHONE', raw: m });
-          return '[REDACTED:PHONE]';
-        })
-        .replace(/\b\d{3}-\d{2}-\d{4}\b/g, (m) => {
-          entities.push({ type: 'SSN', raw: m });
-          return '[REDACTED:SSN]';
-        });
+    let audioR2Key = null;
+    const suppliedKey = String(req.body?.audio_r2_key || '').trim();
+    if (suppliedKey) {
+      // The caller may only reference their own uploads.
+      if (!suppliedKey.startsWith(`uploads/u_${req.user.id}/`)) {
+        return fail(res, 'FORBIDDEN', 'audio_r2_key must live under your own uploads/u_<id>/ prefix', 403);
+      }
+      audioR2Key = suppliedKey;
+    } else if (typeof req.body?.audio_base64 === 'string' && req.body.audio_base64) {
+      const audioBytes = Buffer.from(req.body.audio_base64, 'base64');
+      if (audioBytes.length === 0 || audioBytes.length > 8 * 1024 * 1024) {
+        return fail(res, 'VALIDATION_ERROR', 'audio_base64 must decode to 1 byte – 8 MiB of audio', 400);
+      }
+      if (!s3Client.isConfigured()) {
+        return fail(
+          res,
+          'STT_UPLOAD_UNAVAILABLE',
+          'Inline audio upload needs R2/S3 storage configured; send audio_r2_key instead',
+          503
+        );
+      }
+      audioR2Key = `uploads/u_${req.user.id}/stt_${crypto.randomUUID().slice(0, 12)}.wav`;
+      await s3Client.putObject({ key: audioR2Key, body: audioBytes, contentType: 'audio/wav' });
+    } else {
+      return fail(res, 'AUDIO_REQUIRED', 'audio_r2_key or audio_base64 is required', 400);
     }
 
-    const words = transcript.split(/\s+/).filter(Boolean).map((w, i) => ({
-      word: w,
-      speaker: i < 2 ? 'speaker_0' : 'speaker_1',
-      start_ms: i * 320,
-      end_ms: i * 320 + 280,
-    }));
-
-    return ok(res, {
-      transcript,
-      language_code: 'en',
-      keyterms_boosted: keyterms,
-      entities_redacted: entities.length,
-      words,
-      srt: `1\n00:00:00,000 --> 00:00:03,000\n${transcript}\n`,
-    });
+    // Metered by audio duration (server-side units). The job hold IS the
+    // metering here — enqueueJob holds `units` up front and failFromScene
+    // refunds exactly once on failure, so no second hold is taken.
+    const units = metering.scribeUnitsForMs(durationMs);
+    let queued;
+    try {
+      queued = await RenderJobQueue.enqueueJob({
+        userId: req.user.id,
+        modality: 'stt',
+        scenes: [{ scene_id: 'stt_1', text: '', units }],
+        payload: {
+          source_r2_key: audioR2Key,
+          language_code: languageCode,
+          keyterms,
+          entity_redaction: entityRedaction,
+        },
+      });
+    } catch (err) {
+      if (err.code === 'QUOTA_EXCEEDED') return fail(res, 'QUOTA_EXCEEDED', err.message, 429);
+      throw err;
+    }
+    return ok(
+      res,
+      {
+        job_id: queued.job.id,
+        status: queued.job.status,
+        modality: 'stt',
+        stt_status: 'queued',
+        transcript: null,
+        sse_url: `/api/v1/jobs/${queued.job.id}/events`,
+        poll_url: `/api/v1/jobs/${queued.job.id}`,
+        note: 'Transcription runs on the GPU worker (Faster-Whisper when the model is installed; the job fails honestly with STT_MODEL_UNAVAILABLE when it is not). Poll the job for the transcript JSON output.',
+      },
+      202
+    );
   })
 );
 
@@ -792,18 +950,29 @@ router.post(
         { name: 'chorus', lyrics: 'Sovereign voices rise', style: 'anthemic', duration_sec: 6 },
       ],
     };
-    const synth = synthesizePlayableSpeechWav({
-      text: 'NexaSpeech Music Bed',
-      voiceId: 'music_ace_step',
-      signWithC2pa: req.body?.sign_with_c2pa !== false,
-      modelId: 'ace_step_music_v1',
+    const totalSeconds = (plan.sections || []).reduce((sum, s) => sum + Number(s.duration_sec || 0), 0);
+    // Metered by composed duration (server-side units), held before synthesis.
+    const out = await metering.chargeForWork({
+      userId: req.user.id,
+      modality: 'music_sfx',
+      units: metering.musicUnitsForSeconds(totalSeconds),
+      note: `Music generate (${totalSeconds}s)`,
+      work: async () => {
+        const synth = synthesizePlayableSpeechWav({
+          text: 'NexaSpeech Music Bed',
+          voiceId: 'music_ace_step',
+          signWithC2pa: req.body?.sign_with_c2pa !== false,
+          modelId: 'ace_step_music_v1',
+        });
+        return {
+          composition_plan: plan,
+          audioBase64: synth.audioBase64,
+          mimeType: 'audio/wav',
+          c2paManifest: synth.c2paManifest,
+        };
+      },
     });
-    return ok(res, {
-      composition_plan: plan,
-      audioBase64: synth.audioBase64,
-      mimeType: 'audio/wav',
-      c2paManifest: synth.c2paManifest,
-    }, 201);
+    return ok(res, out, 201);
   })
 );
 
@@ -813,6 +982,26 @@ router.post(
   asyncHandler(async (req, res) => {
     const parsed = MultimodalFlowDagSchema.safeParse(req.body);
     if (!parsed.success) return fail(res, 'VALIDATION_ERROR', parsed.error.issues[0].message, 400);
+    // SECURITY (round 2, N-05): flows had NO consent gate at all — a DAG
+    // could enqueue `avatar_video` jobs referencing any twin/voice. Gate
+    // every `avatar_id` / `voice_id` carried in a node's free-form config.
+    // (Only the known keys can be gated; arbitrary config keys are a
+    // residual — the worker must never trust node config for identity.)
+    try {
+      for (const node of parsed.data.nodes) {
+        const cfg = node.config || {};
+        if (typeof cfg.avatar_id === 'string' && cfg.avatar_id) {
+          const avatarRow = await db.queryOne('SELECT * FROM avatar_twins WHERE id = ?', [cfg.avatar_id]);
+          assertAvatarUsable(avatarRow, req.user.id);
+        }
+        if (typeof cfg.voice_id === 'string' && cfg.voice_id) {
+          const voiceRow = await db.queryOne('SELECT * FROM voices WHERE id = ?', [cfg.voice_id]);
+          assertVoiceUsable(voiceRow, cfg.voice_id, req.user.id);
+        }
+      }
+    } catch (err) {
+      return consentFail(res, err);
+    }
     const batchCount = Math.max(1, parsed.data.batch_rows.length);
     const scenes = Array.from({ length: batchCount }, (_, i) => ({
       scene_id: `flow_run_${i + 1}`,
@@ -853,6 +1042,23 @@ router.post(
     const parsed = AgentWorkflowRequestSchema.safeParse(req.body);
     if (!parsed.success) {
       return fail(res, 'INVALID_AGENT_WORKFLOW', parsed.error.issues[0].message, 400);
+    }
+    // SECURITY (round 2, N-05): agent graph nodes carry `avatar_id` /
+    // `voice_id` and previously had no ownership gate — a workflow could
+    // bind someone else's approved twin or private voice to a live agent.
+    try {
+      for (const node of parsed.data.nodes) {
+        if (node.avatar_id) {
+          const avatarRow = await db.queryOne('SELECT * FROM avatar_twins WHERE id = ?', [node.avatar_id]);
+          assertAvatarUsable(avatarRow, req.user.id);
+        }
+        if (node.voice_id) {
+          const voiceRow = await db.queryOne('SELECT * FROM voices WHERE id = ?', [node.voice_id]);
+          assertVoiceUsable(voiceRow, node.voice_id, req.user.id);
+        }
+      }
+    } catch (err) {
+      return consentFail(res, err);
     }
     const id = `agt_${crypto.randomUUID().slice(0, 12)}`;
     const now = new Date().toISOString();
@@ -900,8 +1106,12 @@ router.post(
 );
 
 // ---- Direct-to-R2 Multipart Presigning (`<= 5 GiB`) & Ephemeral Ref ---------
+// Real S3 SigV4 (overnight backend, Phase 2). When R2 credentials are not
+// configured these endpoints honestly refuse with R2_NOT_CONFIGURED —
+// the previous stub signatures (nothing validated them) are gone.
 router.post(
   '/media/presign-multipart',
+  presignLimiter,
   requireAuth,
   asyncHandler(async (req, res) => {
     const filename = String(req.body?.filename || 'source.mp4').replace(/[^a-zA-Z0-9._-]/g, '_');
@@ -910,29 +1120,135 @@ router.post(
     if (sizeBytes < 0 || sizeBytes > MAX_5_GIB) {
       return fail(res, 'FILE_TOO_LARGE', 'Direct multipart uploads support up to 5 GiB per asset', 413);
     }
+    if (!s3Client.isConfigured()) {
+      return fail(
+        res,
+        'R2_NOT_CONFIGURED',
+        'R2/S3 storage is not configured on this deployment; uploads are disabled (no stub signatures are issued)',
+        503
+      );
+    }
     const partSize = 16 * 1024 * 1024; // 16 MiB parts
     const partCount = Math.max(1, Math.ceil(sizeBytes / partSize));
     const assetId = `asset_${crypto.randomUUID().slice(0, 12)}`;
     const r2Key = `uploads/u_${req.user.id}/${assetId}_${filename}`;
+    const contentType = String(req.body?.content_type || 'application/octet-stream').slice(0, 120);
+
+    let uploadId;
+    try {
+      uploadId = await s3Client.createMultipartUpload({ key: r2Key, contentType });
+    } catch (err) {
+      return fail(res, 'R2_UPSTREAM_ERROR', `Could not initiate multipart upload: ${err.message}`, 502);
+    }
+    await MediaAsset.create({
+      id: assetId,
+      userId: req.user.id,
+      r2Key,
+      filename,
+      sizeBytes,
+      contentType,
+      uploadId,
+    });
+    await MediaAsset.setStatus(assetId, 'uploading', { uploadId });
 
     const parts = Array.from({ length: Math.min(partCount, 320) }, (_, idx) => ({
       partNumber: idx + 1,
-      putUrl: `${config.R2_PUBLIC_BASE_URL}/multipart/${r2Key}?partNumber=${idx + 1}&sig=${signUploadPart(r2Key, idx + 1)}`,
+      putUrl: s3Client.presignUploadPart({ key: r2Key, uploadId, partNumber: idx + 1, expiresSec: 900 }),
     }));
 
-    return ok(res, { asset_id: assetId, r2_key: r2Key, bucket: config.R2_BUCKET, parts }, 201);
+    return ok(res, { asset_id: assetId, r2_key: r2Key, bucket: config.R2_BUCKET, upload_id: uploadId, parts }, 201);
+  })
+);
+
+// Completes a multipart upload server-side: validates the caller's part
+// ETags, calls S3 CompleteMultipartUpload, and marks the asset `staged`
+// in the media_assets registry. Without this call, parts stay orphaned.
+router.post(
+  '/media/complete-multipart',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const assetId = String(req.body?.asset_id || '');
+    const parts = Array.isArray(req.body?.parts) ? req.body.parts : [];
+    if (!assetId) return fail(res, 'VALIDATION_ERROR', 'asset_id is required', 400);
+    const asset = await MediaAsset.getOwnedByUser(assetId, req.user.id);
+    if (!asset) return fail(res, 'NOT_FOUND', 'Media asset not found', 404);
+    if (asset.status === 'staged') {
+      return ok(res, { asset_id: asset.id, r2_key: asset.r2_key, status: 'staged', deduplicated: true });
+    }
+    if (asset.status === 'aborted') {
+      return fail(res, 'UPLOAD_ABORTED', 'This upload was aborted', 409);
+    }
+    if (!asset.upload_id) return fail(res, 'VALIDATION_ERROR', 'Asset has no multipart upload to complete', 400);
+    if (parts.length === 0 || parts.length > 320) {
+      return fail(res, 'VALIDATION_ERROR', 'parts must list 1–320 uploaded parts with partNumber + etag', 400);
+    }
+    const seen = new Set();
+    for (const p of parts) {
+      const n = Number(p?.partNumber);
+      if (!Number.isInteger(n) || n < 1 || n > 320 || seen.has(n) || typeof p?.etag !== 'string' || !p.etag) {
+        return fail(res, 'VALIDATION_ERROR', 'Each part needs a unique partNumber (1–320) and a non-empty etag', 400);
+      }
+      seen.add(n);
+    }
+    if (!s3Client.isConfigured()) {
+      return fail(res, 'R2_NOT_CONFIGURED', 'R2/S3 storage is not configured on this deployment', 503);
+    }
+    try {
+      const done = await s3Client.completeMultipartUpload({
+        key: asset.r2_key,
+        uploadId: asset.upload_id,
+        parts: parts.map((p) => ({ partNumber: Number(p.partNumber), etag: String(p.etag) })),
+      });
+      await MediaAsset.setStatus(asset.id, 'staged', { parts });
+      return ok(res, { asset_id: asset.id, r2_key: asset.r2_key, status: 'staged', etag: done.etag || null });
+    } catch (err) {
+      return fail(res, 'R2_UPSTREAM_ERROR', `CompleteMultipartUpload failed: ${err.message}`, 502);
+    }
+  })
+);
+
+// Aborts an incomplete multipart upload (frees R2-side parts billing) and
+// marks the asset `aborted`. Idempotent.
+router.post(
+  '/media/:assetId/abort',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const asset = await MediaAsset.getOwnedByUser(req.params.assetId, req.user.id);
+    if (!asset) return fail(res, 'NOT_FOUND', 'Media asset not found', 404);
+    if (asset.status === 'staged') {
+      return fail(res, 'UPLOAD_STAGED', 'A staged upload cannot be aborted', 409);
+    }
+    if (asset.upload_id && s3Client.isConfigured()) {
+      try {
+        await s3Client.abortMultipartUpload({ key: asset.r2_key, uploadId: asset.upload_id });
+      } catch (err) {
+        return fail(res, 'R2_UPSTREAM_ERROR', `AbortMultipartUpload failed: ${err.message}`, 502);
+      }
+    }
+    await MediaAsset.setStatus(asset.id, 'aborted');
+    return ok(res, { asset_id: asset.id, aborted: true });
   })
 );
 
 router.post(
   '/media/ephemeral-ref',
+  presignLimiter,
   requireAuth,
   asyncHandler(async (req, res) => {
+    if (!s3Client.isConfigured()) {
+      return fail(
+        res,
+        'R2_NOT_CONFIGURED',
+        'R2/S3 storage is not configured on this deployment; ephemeral uploads are disabled',
+        503
+      );
+    }
     const refId = `eref_${crypto.randomUUID().slice(0, 14)}`;
+    const r2Key = `ephemeral/u_${req.user.id}/${refId}`;
     return ok(res, {
       ref_id: refId,
       expires_in_seconds: 600,
-      put_url: `${config.R2_PUBLIC_BASE_URL}/ephemeral/${refId}`,
+      put_url: s3Client.presignPutObject({ key: r2Key, expiresSec: 600 }),
     }, 201);
   })
 );
@@ -978,13 +1294,16 @@ router.get(
       res.write(`id: ${ev.seq}\nevent: ${ev.event}\ndata: ${JSON.stringify(ev)}\n\n`);
     };
 
-    // Replay missed events on reconnect via Last-Event-ID
+    // Replay missed events on reconnect via Last-Event-ID (durable
+    // job_events table + in-process ring, monotonic seq — see
+    // models/RenderJobQueue.js getEventsSince).
     const lastId = Number(req.headers['last-event-id'] || req.query?.lastEventId || 0);
-    for (const past of RenderJobQueue.getEventsSince(req.params.id, lastId)) {
+    for (const past of await RenderJobQueue.getEventsSince(req.params.id, lastId)) {
       writeEvent(past);
     }
 
-    // Immediate snapshot frame
+    // Immediate snapshot frame + reconnect delay hint
+    res.write('retry: 5000\n');
     res.write(`: connected job=${req.params.id}\n\n`);
 
     if (req.query?.once === '1') {
@@ -993,7 +1312,12 @@ router.get(
 
     const onEvent = (ev) => {
       writeEvent(ev);
-      if (ev.event === 'job_completed' || ev.event === 'job_failed') {
+      if (
+        ev.event === 'job_completed' ||
+        ev.event === 'job_failed' ||
+        ev.event === 'job_partial_failed' ||
+        ev.event === 'job_cancelled'
+      ) {
         cleanup();
         res.end();
       }
@@ -1019,9 +1343,15 @@ router.post(
   '/jobs/:id/resume',
   requireAuth,
   asyncHandler(async (req, res) => {
-    const resumed = await RenderJobQueue.resumeJob(req.params.id, req.user.id);
-    if (!resumed) return fail(res, 'NOT_FOUND', 'Job not found', 404);
-    return ok(res, resumed);
+    try {
+      const resumed = await RenderJobQueue.resumeJob(req.params.id, req.user.id);
+      if (!resumed) return fail(res, 'NOT_FOUND', 'Job not found', 404);
+      return ok(res, resumed);
+    } catch (err) {
+      if (err.code === 'JOB_NOT_RESUMABLE') return fail(res, 'JOB_NOT_RESUMABLE', err.message, 409);
+      if (err.code === 'FORBIDDEN') return fail(res, 'FORBIDDEN', err.message, 403);
+      throw err;
+    }
   })
 );
 
@@ -1042,7 +1372,49 @@ router.post(
       failedSceneIdx: firstUnfinished.scene_idx,
       errorMessage: 'User requested partial job cancellation & refund',
     });
+    // SECURITY (round 2, N-02): refunds are exactly-once. A repeat refund
+    // returns refundedUnits 0 (scenes already failed/refunded are skipped);
+    // a terminal job returns 409 instead of re-running the refund loop.
+    if (outcome === 'JOB_NOT_ACTIVE') {
+      return fail(res, 'JOB_NOT_ACTIVE', 'Job is in a terminal state and no longer accepts refunds', 409);
+    }
     return ok(res, outcome);
+  })
+);
+
+// ---- Live Avatar (LiveKit) token ------------------------------------------
+// Real token minting structure, key-gated: with LIVEKIT_API_KEY /
+// LIVEKIT_API_SECRET configured this mints a real LiveKit access JWT
+// (HS256, video grants for one room). Without keys it honestly reports
+// LIVEKIT_NOT_CONFIGURED with mock:true — no fake token is ever issued.
+router.post(
+  '/live-avatar/token',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const agentId = String(req.body?.agent_id || req.body?.agentId || '').trim();
+    const room = String(req.body?.room || '').trim() || `live_${agentId || `u${req.user.id}`}`.slice(0, 120);
+    if (!livekit.isConfigured()) {
+      return fail(
+        res,
+        'LIVEKIT_NOT_CONFIGURED',
+        'Live avatar is not configured on this deployment (no LiveKit API key); the room is unavailable, not mocked',
+        503,
+        { mock: true, room, livekit_ws_url: config.LIVEKIT_WS_URL }
+      );
+    }
+    const token = livekit.mintLiveKitToken({
+      identity: `user_${req.user.id}`,
+      room,
+      name: req.user.name || req.user.email,
+    });
+    return ok(res, {
+      mock: false,
+      token,
+      room,
+      identity: `user_${req.user.id}`,
+      url: config.LIVEKIT_WS_URL,
+      expires_in_seconds: 6 * 60 * 60,
+    });
   })
 );
 

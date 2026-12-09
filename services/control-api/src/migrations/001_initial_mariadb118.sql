@@ -66,6 +66,7 @@ CREATE TABLE IF NOT EXISTS device_tokens (
   app_version VARCHAR(40) NULL,
   product VARCHAR(40) NOT NULL DEFAULT 'nexaspeech',
   last_seen_at VARCHAR(40) NULL,
+  expires_at VARCHAR(40) NULL,
   revoked_at VARCHAR(40) NULL,
   revoked_reason VARCHAR(64) NULL,
   created_at VARCHAR(40) NOT NULL,

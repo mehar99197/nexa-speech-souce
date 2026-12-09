@@ -40,19 +40,19 @@ const NODE_TYPE_LABELS: Record<NodeType, string> = {
 };
 
 /**
- * Priority 2 — AgentGraphBuilder: visual directed-graph conversational agent
+ * Priority 2 — AgentGraphBuilder: directed-graph conversational agent
  * editor (`nodes` + `edges`, subagent handoffs, RAG document indexing, MCP
  * client + custom webhook tools, automated persona evaluation test suites,
  * live deployment to Web / Widget / LiveKit / SIP Trunk URI / WhatsApp
  * Business Cloud — zero Twilio).
  *
  * Wired to POST /api/v1/agents/workflows (AgentWorkflowRequestSchema) and
- * POST /api/v1/agents/:id/evaluate. The graph canvas is list-based (nodes in
- * order + explicit edges) — no extra graph dependency.
+ * POST /api/v1/agents/:id/evaluate. The graph editor is list-based (nodes in
+ * order + explicit edges) — no drag-and-drop canvas yet.
  */
 
 export function AgentGraphBuilder() {
-  const [agentName, setAgentName] = useState('Nexa Sovereign Support Concierge');
+  const [agentName, setAgentName] = useState('Support Concierge');
   const [nodes, setNodes] = useState<GraphNodeDraft[]>([
     { id: 'n_start', type: 'start', label: 'Entry Greeting' },
     { id: 'n_persona', type: 'persona', label: 'Concierge LLM + Aria v4', voice_id: 'voice_aria_v4', llm_model: 'nexa_llm_default', system_prompt: 'You are the NexaSpeech concierge. Be concise and helpful.' },
@@ -78,6 +78,7 @@ export function AgentGraphBuilder() {
   const [whatsappPhoneId, setWhatsappPhoneId] = useState('');
   const [evalScenario, setEvalScenario] = useState('Hello, help me configure 4K avatar rendering');
   const [status, setStatus] = useState('');
+  const [statusOk, setStatusOk] = useState(true);
   const [busy, setBusy] = useState(false);
 
   const addNode = () => {
@@ -129,6 +130,7 @@ export function AgentGraphBuilder() {
     });
     if (!created.ok || !created.data) {
       setBusy(false);
+      setStatusOk(false);
       setStatus(created.error?.message || 'Failed to create agent workflow');
       return;
     }
@@ -138,20 +140,25 @@ export function AgentGraphBuilder() {
     );
     setBusy(false);
     if (evalRes.ok && evalRes.data) {
+      // The server's evaluation is currently a stub that always passes — the
+      // count is server-reported, not a measured result. Label it as such
+      // until the backend scores scenarios for real.
+      setStatusOk(true);
       setStatus(
-        `Agent ${created.data.agent_id} deployed (${channels.join(', ')}) · Evaluation: ${evalRes.data.passed}/${evalRes.data.total} PASSED`
+        `Agent ${created.data.agent_id} deployed (${channels.join(', ')}) · Server-reported evaluation: ${evalRes.data.passed}/${evalRes.data.total} passed (evaluation scoring is a server stub — not a measured result yet)`
       );
     } else {
+      setStatusOk(false);
       setStatus(evalRes.error?.message || 'Evaluation failed');
     }
   };
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 text-xs">
-      <div className="lg:col-span-7 rounded-xl border border-slate-700/60 bg-slate-900/70 p-4 space-y-3">
+      <div className="lg:col-span-7 rounded-xl border border-[var(--nx-border-strong)] bg-[var(--nx-panel)] p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h3 className="text-sm font-bold text-white">Directed-Graph Conversational Agent Builder</h3>
-          <span className="rounded-full border border-sky-700 bg-sky-950 px-2.5 py-0.5 text-[11px] text-sky-300">
+          <h3 className="text-sm font-bold text-[var(--nx-text)]">Conversational Agent Builder — nodes &amp; edges (list view)</h3>
+          <span className="rounded-full border border-[var(--nx-accent-border)] bg-[var(--nx-accent-soft)] px-2.5 py-0.5 text-[11px] text-[var(--nx-accent-text)]">
             {nodes.length} nodes · {edges.length} edges · {tools.length} tools
           </span>
         </div>
@@ -160,26 +167,26 @@ export function AgentGraphBuilder() {
           aria-label="Agent name"
           value={agentName}
           onChange={(e) => setAgentName(e.target.value)}
-          className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
+          className="w-full rounded-lg border border-[var(--nx-border-strong)] bg-[var(--nx-bg-deep)] px-3 py-2 text-[var(--nx-text)]"
         />
         <ol className="space-y-2">
           {nodes.map((node) => (
-            <li key={node.id} data-testid={`graph-node-${node.id}`} className="rounded-lg border border-slate-800 bg-slate-950 p-3 space-y-1.5">
+            <li key={node.id} data-testid={`graph-node-${node.id}`} className="rounded-lg border border-[var(--nx-border)] bg-[var(--nx-bg-deep)] p-3 space-y-1.5">
               <div className="flex items-center gap-2">
-                <span className="rounded bg-violet-600/20 px-2 py-0.5 font-bold text-violet-300">{NODE_TYPE_LABELS[node.type]}</span>
+                <span className="rounded bg-[var(--nx-panel-2)] px-2 py-0.5 font-bold text-[var(--nx-violet-text)]">{NODE_TYPE_LABELS[node.type]}</span>
                 <input
                   aria-label={`Node ${node.id} label`}
                   value={node.label}
                   onChange={(e) =>
                     setNodes((prev) => prev.map((n) => (n.id === node.id ? { ...n, label: e.target.value } : n)))
                   }
-                  className="flex-1 rounded border border-slate-700 bg-slate-900 px-2 py-1 text-white"
+                  className="flex-1 rounded border border-[var(--nx-border-strong)] bg-[var(--nx-panel-2)] px-2 py-1 text-[var(--nx-text)]"
                 />
                 <button
                   type="button"
                   aria-label={`Remove node ${node.id}`}
                   onClick={() => removeNode(node.id)}
-                  className="rounded bg-slate-800 px-2 py-0.5 text-rose-300 cursor-pointer"
+                  className="min-h-6 min-w-6 rounded bg-[var(--nx-panel-2)] px-2 py-0.5 text-[var(--nx-danger-text)] cursor-pointer"
                 >
                   ✕
                 </button>
@@ -192,7 +199,7 @@ export function AgentGraphBuilder() {
                   onChange={(e) =>
                     setNodes((prev) => prev.map((n) => (n.id === node.id ? { ...n, system_prompt: e.target.value } : n)))
                   }
-                  className="w-full rounded border border-slate-800 bg-slate-900 px-2 py-1 text-white"
+                  className="w-full rounded border border-[var(--nx-border)] bg-[var(--nx-panel-2)] px-2 py-1 text-[var(--nx-text)]"
                 />
               )}
               {node.type === 'persona' && (
@@ -203,7 +210,7 @@ export function AgentGraphBuilder() {
                     onChange={(e) =>
                       setNodes((prev) => prev.map((n) => (n.id === node.id ? { ...n, voice_id: e.target.value || undefined } : n)))
                     }
-                    className="rounded border border-slate-700 bg-slate-900 px-2 py-1 text-white"
+                    className="rounded border border-[var(--nx-border-strong)] bg-[var(--nx-panel-2)] px-2 py-1 text-[var(--nx-text)]"
                   >
                     <option value="">No voice</option>
                     <option value="voice_aria_v4">Aria v4</option>
@@ -216,7 +223,7 @@ export function AgentGraphBuilder() {
                     onChange={(e) =>
                       setNodes((prev) => prev.map((n) => (n.id === node.id ? { ...n, llm_model: e.target.value || undefined } : n)))
                     }
-                    className="flex-1 rounded border border-slate-700 bg-slate-900 px-2 py-1 text-white"
+                    className="flex-1 rounded border border-[var(--nx-border-strong)] bg-[var(--nx-panel-2)] px-2 py-1 text-[var(--nx-text)]"
                   />
                 </div>
               )}
@@ -228,7 +235,7 @@ export function AgentGraphBuilder() {
             aria-label="New node type"
             value={newNodeType}
             onChange={(e) => setNewNodeType(e.target.value as NodeType)}
-            className="rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-white"
+            className="rounded border border-[var(--nx-border-strong)] bg-[var(--nx-bg-deep)] px-2.5 py-1.5 text-[var(--nx-text)]"
           >
             {(Object.keys(NODE_TYPE_LABELS) as NodeType[]).map((t) => (
               <option key={t} value={t}>
@@ -240,33 +247,33 @@ export function AgentGraphBuilder() {
             type="button"
             data-testid="btn-add-graph-node"
             onClick={addNode}
-            className="rounded-lg bg-slate-800 px-3 py-1.5 font-semibold text-sky-300 border border-slate-600 cursor-pointer"
+            className="rounded-lg bg-[var(--nx-panel-2)] px-3 py-1.5 font-semibold text-[var(--nx-accent-text)] border border-[var(--nx-border-strong)] cursor-pointer"
           >
             + Add Node
           </button>
         </div>
-        <div className="rounded border border-slate-800 bg-slate-950 p-2.5 font-mono text-[11px] text-slate-400">
+        <div className="rounded border border-[var(--nx-border)] bg-[var(--nx-bg-deep)] p-2.5 font-mono text-[11px] text-[var(--nx-muted)]">
           Edges: {edges.map((e) => `${e.source} → ${e.target}${e.condition ? ` (${e.condition})` : ''}`).join(' · ') || '—'}
         </div>
       </div>
 
       <div className="lg:col-span-5 space-y-4">
-        <div className="rounded-xl border border-slate-700/60 bg-slate-900/70 p-4 space-y-3">
-          <h4 className="text-sm font-bold text-white">Tools — Webhooks, MCP &amp; RAG</h4>
+        <div className="rounded-xl border border-[var(--nx-border-strong)] bg-[var(--nx-panel)] p-4 space-y-3">
+          <h4 className="text-sm font-bold text-[var(--nx-text)]">Tools — Webhooks, MCP &amp; RAG</h4>
           {tools.map((tool, idx) => (
-            <div key={idx} className="flex items-center gap-2 rounded border border-slate-800 bg-slate-950 p-2">
-              <span className="rounded bg-slate-800 px-2 py-0.5 font-bold uppercase text-sky-300">{tool.kind}</span>
+            <div key={idx} className="flex items-center gap-2 rounded border border-[var(--nx-border)] bg-[var(--nx-bg-deep)] p-2">
+              <span className="rounded bg-[var(--nx-panel-2)] px-2 py-0.5 font-bold uppercase text-[var(--nx-accent-text)]">{tool.kind}</span>
               <input
                 aria-label={`Tool ${idx + 1} name`}
                 value={tool.name}
                 onChange={(e) => setTools((prev) => prev.map((t, i) => (i === idx ? { ...t, name: e.target.value } : t)))}
-                className="flex-1 rounded border border-slate-700 bg-slate-900 px-2 py-1 text-white"
+                className="flex-1 rounded border border-[var(--nx-border-strong)] bg-[var(--nx-panel-2)] px-2 py-1 text-[var(--nx-text)]"
               />
               <button
                 type="button"
                 aria-label={`Remove tool ${idx + 1}`}
                 onClick={() => setTools((prev) => prev.filter((_, i) => i !== idx))}
-                className="rounded bg-slate-800 px-2 py-0.5 text-rose-300 cursor-pointer"
+                className="min-h-6 min-w-6 rounded bg-[var(--nx-panel-2)] px-2 py-0.5 text-[var(--nx-danger-text)] cursor-pointer"
               >
                 ✕
               </button>
@@ -277,7 +284,7 @@ export function AgentGraphBuilder() {
               aria-label="New tool kind"
               value={newToolKind}
               onChange={(e) => setNewToolKind(e.target.value as 'webhook' | 'mcp' | 'rag_kb')}
-              className="rounded border border-slate-700 bg-slate-950 px-2 py-1 text-white"
+              className="rounded border border-[var(--nx-border-strong)] bg-[var(--nx-bg-deep)] px-2 py-1 text-[var(--nx-text)]"
             >
               <option value="webhook">Webhook</option>
               <option value="mcp">MCP Server</option>
@@ -286,18 +293,18 @@ export function AgentGraphBuilder() {
             <button
               type="button"
               onClick={addTool}
-              className="rounded-lg bg-slate-800 px-3 py-1 font-semibold text-sky-300 border border-slate-600 cursor-pointer"
+              className="rounded-lg bg-[var(--nx-panel-2)] px-3 py-1 font-semibold text-[var(--nx-accent-text)] border border-[var(--nx-border-strong)] cursor-pointer"
             >
               + Add Tool
             </button>
           </div>
         </div>
 
-        <div className="rounded-xl border border-slate-700/60 bg-slate-900/70 p-4 space-y-3">
-          <h4 className="text-sm font-bold text-white">Deploy Channels (zero Twilio)</h4>
+        <div className="rounded-xl border border-[var(--nx-border-strong)] bg-[var(--nx-panel)] p-4 space-y-3">
+          <h4 className="text-sm font-bold text-[var(--nx-text)]">Deploy Channels (zero Twilio)</h4>
           <div className="flex flex-wrap gap-2">
             {AGENT_DEPLOY_CHANNELS.map((ch) => (
-              <label key={ch} className="flex items-center gap-1 rounded bg-slate-800 px-2 py-1 text-slate-200">
+              <label key={ch} className="flex items-center gap-1 rounded bg-[var(--nx-panel-2)] px-2 py-1 text-[var(--nx-text)]">
                 <input
                   type="checkbox"
                   checked={channels.includes(ch)}
@@ -313,32 +320,32 @@ export function AgentGraphBuilder() {
             aria-label="SIP Trunk URI"
             value={sipUri}
             onChange={(e) => setSipUri(e.target.value)}
-            className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-white"
+            className="w-full rounded border border-[var(--nx-border-strong)] bg-[var(--nx-bg-deep)] px-2.5 py-1.5 font-mono text-[var(--nx-text)]"
           />
           <input
             aria-label="WhatsApp phone number ID"
             placeholder="WhatsApp Business phone_number_id (optional)"
             value={whatsappPhoneId}
             onChange={(e) => setWhatsappPhoneId(e.target.value)}
-            className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-white"
+            className="w-full rounded border border-[var(--nx-border-strong)] bg-[var(--nx-bg-deep)] px-2.5 py-1.5 text-[var(--nx-text)]"
           />
           <input
             aria-label="Evaluation scenario utterance"
             value={evalScenario}
             onChange={(e) => setEvalScenario(e.target.value)}
-            className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-white"
+            className="w-full rounded border border-[var(--nx-border-strong)] bg-[var(--nx-bg-deep)] px-2.5 py-1.5 text-[var(--nx-text)]"
           />
           <button
             type="button"
             data-testid="btn-deploy-graph-agent"
             onClick={deployAndEvaluate}
             disabled={busy || nodes.length === 0 || channels.length === 0}
-            className="rounded-lg bg-sky-600 hover:bg-sky-500 px-4 py-2 font-bold text-white cursor-pointer disabled:opacity-50"
+            className="rounded-lg bg-[var(--nx-accent)] hover:bg-[var(--nx-accent-hover)] px-4 py-2 font-bold text-white cursor-pointer disabled:opacity-50"
           >
             {busy ? 'Deploying…' : 'Deploy Graph & Run Evaluation Suite'}
           </button>
           {status && (
-            <p data-testid="graph-agent-status" className="text-emerald-400">
+            <p data-testid="graph-agent-status" role={statusOk ? 'status' : 'alert'} className={statusOk ? 'text-[var(--nx-success-text)]' : 'text-[var(--nx-danger-text)]'}>
               {status}
             </p>
           )}

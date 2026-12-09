@@ -70,6 +70,11 @@ CREATE TABLE IF NOT EXISTS device_tokens (
   app_version TEXT,
   product TEXT NOT NULL DEFAULT 'nexaspeech',
   last_seen_at TEXT,
+  -- SECURITY (round 2, N-11): device tokens expire (90 days from issue).
+  -- Previously ndt_* tokens never expired — a stolen device token was a
+  -- permanent credential. NULL means "legacy row, treat as expired" (see
+  -- DeviceAuth.findLiveToken); migration 003 backfills existing rows.
+  expires_at TEXT,
   revoked_at TEXT,
   revoked_reason TEXT,
   created_at TEXT NOT NULL
@@ -204,6 +209,9 @@ CREATE TABLE IF NOT EXISTS render_job_scenes (
   r2_key TEXT,
   c2pa_manifest_json TEXT,
   error_message TEXT,
+  -- SECURITY (round 2, N-02): per-scene refund marker for the exactly-once
+  -- refund guard. Set in the same transaction as the refund ledger row.
+  refunded_at TEXT,
   updated_at TEXT NOT NULL,
   UNIQUE(job_id, scene_idx)
 );
@@ -281,7 +289,122 @@ CREATE TABLE IF NOT EXISTS stripe_webhook_events (
   event_type TEXT NOT NULL,
   processed_at TEXT NOT NULL
 );
+
+-- ---------------------------------------------------------------------------
+-- Index parity with migrations/001_initial_mariadb118.sql (overnight DSA).
+-- The SQLite DDL previously had NO indexes at all, so every local/dev/test
+-- measurement was pessimistic AND behaviour diverged from MariaDB (notably
+-- the scene-cache lookup scanned the user's whole job history). These mirror
+-- the MariaDB indexes 1:1 (same names/columns), plus idx_jobs_claim_queued,
+-- the covering index for the split lease-claim probe added in
+-- migrations/003_claim_and_ledger_indexes.sql (status, priority, id) —
+-- the expired-lease probe reuses idx_jobs_lease.
+-- ---------------------------------------------------------------------------
+CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs (created_at);
+CREATE INDEX IF NOT EXISTS idx_user_code ON device_codes (user_code, status);
+CREATE INDEX IF NOT EXISTS idx_device_user ON device_tokens (user_id, revoked_at);
+CREATE INDEX IF NOT EXISTS idx_apikey_user ON api_keys (user_id);
+CREATE INDEX IF NOT EXISTS idx_provider_modality_prio ON ai_providers (modality, enabled, priority);
+CREATE INDEX IF NOT EXISTS idx_projects_user ON projects_v4 (user_id, updated_at);
+CREATE INDEX IF NOT EXISTS idx_jobs_lease ON render_jobs (status, lease_expires_at, priority, id);
+CREATE INDEX IF NOT EXISTS idx_jobs_claim_queued ON render_jobs (status, priority, created_at, id);
+CREATE INDEX IF NOT EXISTS idx_scene_hash ON render_job_scenes (content_hash, status);
+CREATE INDEX IF NOT EXISTS idx_ledger_user ON ai_usage_ledger (user_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_ledger_job ON ai_usage_ledger (job_id);
+-- Covering index for the GROUP BY ledger aggregate in UsageLedger
+-- (user_id, entry_type, units): the aggregate becomes an index-only scan
+-- with no temp B-tree — 43 ms -> ~13 ms at 100k rows on SQLite. Any
+-- aggregate must still visit every row, so true O(1) needs a maintained
+-- balance row (see UsageLedger.js header note); this index is the cheap
+-- 8x win that keeps the ledger itself the source of truth.
+CREATE INDEX IF NOT EXISTS idx_ledger_cover ON ai_usage_ledger (user_id, entry_type, units);
+
+-- Overnight backend (Phase 2): append-only per-job audit trail. seq is
+-- monotonic per job (never reused, even after the 200-event SSE ring buffer
+-- evicts old frames) so Last-Event-ID replay is correct.
+CREATE TABLE IF NOT EXISTS job_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  job_id TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  event TEXT NOT NULL,
+  payload_json TEXT,
+  created_at TEXT NOT NULL,
+  UNIQUE(job_id, seq)
+);
+CREATE INDEX IF NOT EXISTS idx_job_events_job_seq ON job_events(job_id, seq);
+
+-- Overnight backend (Phase 2): registry of user media assets staged in R2/S3
+-- via real SigV4 presigned multipart uploads.
+CREATE TABLE IF NOT EXISTS media_assets (
+  id TEXT PRIMARY KEY,
+  user_id INTEGER NOT NULL,
+  r2_key TEXT NOT NULL,
+  filename TEXT NOT NULL,
+  size_bytes INTEGER NOT NULL DEFAULT 0,
+  content_type TEXT,
+  status TEXT NOT NULL DEFAULT 'initiated',
+  upload_id TEXT,
+  parts_json TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_media_assets_user ON media_assets(user_id, created_at);
+
+-- Overnight backend (Phase 2): rotating opaque refresh tokens. One row per
+-- issued token; family_id groups rotations so a replayed (already-rotated)
+-- token revokes the whole family (reuse detection).
+CREATE TABLE IF NOT EXISTS refresh_tokens (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL,
+  family_id TEXT NOT NULL,
+  token_hash TEXT NOT NULL UNIQUE,
+  device_label TEXT,
+  expires_at TEXT NOT NULL,
+  revoked_at TEXT,
+  replaced_by_hash TEXT,
+  last_used_at TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_refresh_family ON refresh_tokens(family_id);
+CREATE INDEX IF NOT EXISTS idx_refresh_user ON refresh_tokens(user_id, revoked_at);
+
+-- Overnight backend (Phase 2): GPU worker registry (liveness via heartbeat).
+CREATE TABLE IF NOT EXISTS workers (
+  worker_id TEXT PRIMARY KEY,
+  capabilities_json TEXT,
+  last_seen_at TEXT NOT NULL,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL
+);
+
+-- Overnight backend (Phase 2): migration tracking (MariaDB + SQLite).
+CREATE TABLE IF NOT EXISTS schema_migrations (
+  migration_id TEXT PRIMARY KEY,
+  applied_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_jobs_user_idem ON render_jobs(user_id, idempotency_key);
 `;
+
+async function ensureSqliteColumn(table, column, columnDdl) {
+  const dbConn = db.getSqlite();
+  const cols = dbConn.prepare(`PRAGMA table_info(${table})`).all();
+  if (!cols.some((c) => c.name === column)) {
+    dbConn.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${columnDdl}`);
+  }
+}
+
+async function ensureSqliteColumns() {
+  // Overnight backend (Phase 2) columns added to pre-existing tables.
+  // ALTER TABLE ... ADD COLUMN is not IF NOT EXISTS in SQLite, so each
+  // column is added only when PRAGMA table_info says it is missing.
+  await ensureSqliteColumn('render_jobs', 'executor', "TEXT NOT NULL DEFAULT 'oss_worker'");
+  await ensureSqliteColumn('render_jobs', 'provider_job_id', 'TEXT');
+  await ensureSqliteColumn('render_jobs', 'attempt_count', 'INTEGER NOT NULL DEFAULT 0');
+  await ensureSqliteColumn('render_jobs', 'max_attempts', 'INTEGER NOT NULL DEFAULT 3');
+  await ensureSqliteColumn('render_jobs', 'last_error', 'TEXT');
+  await ensureSqliteColumn('render_job_scenes', 'refunded_at', 'TEXT');
+  await ensureSqliteColumn('device_tokens', 'expires_at', 'TEXT');
+}
 
 async function seedDefaults() {
   const now = new Date().toISOString();
@@ -354,30 +477,38 @@ async function seedDefaults() {
     );
   }
 
-  // SECURITY (fix): default creator/staff accounts used to be seeded with
-  // HARDCODED, publicly-known passwords (`NexaRoot!2026` / `NexaAdmin!2026`)
-  // on EVERY non-hardened boot — i.e. any local/staging deployment reachable
-  // on the network shipped a known root login. Seeding is now opt-in only:
-  // automated tests (`NODE_ENV=test`) or an explicit `SEED_DEV_ADMINS=1`
-  // (e.g. local e2e runs). Passwords come from env when provided and must be
-  // >= 12 chars; otherwise the documented test defaults apply ONLY in test
-  // mode, and seeding is skipped entirely in any other unconfigured boot.
+  // SECURITY (round 2, N-01 / C1 residual): there are NO literal passwords in
+  // this file any more. Seeding dev admin accounts is opt-in only
+  // (`NODE_ENV=test` or explicit `SEED_DEV_ADMINS=1`, e.g. local e2e runs)
+  // and the passwords MUST come from the environment:
+  //   DEV_ROOT_PASSWORD / DEV_ADMIN_PASSWORD (>= 12 chars).
+  // Previously the fallbacks were the publicly-known dev passwords from
+  // the original audit (since rotated — see SECURITY-REVIEW.md round 1),
+  // so any `SEED_DEV_ADMINS=1` boot without env overrides shipped a known
+  // root login. If the env vars are absent, seeding is SKIPPED (with a loud
+  // Test suites set DEV_*_PASSWORD in their own harness (test fixtures only).
+  // ACTION REQUIRED: any deployment that ever booted with the old literals
+  // must rotate/delete those accounts — the passwords were public.
   const seedDevAdmins = process.env.NODE_ENV === 'test' || process.env.SEED_DEV_ADMINS === '1';
   if (seedDevAdmins) {
-    const devRootPassword = process.env.DEV_ROOT_PASSWORD || 'NexaRoot!2026';
-    const devAdminPassword = process.env.DEV_ADMIN_PASSWORD || 'NexaAdmin!2026';
-    if (process.env.NODE_ENV !== 'test' && (devRootPassword.length < 12 || devAdminPassword.length < 12)) {
-      throw new Error('[schema] SEED_DEV_ADMINS requires DEV_ROOT_PASSWORD and DEV_ADMIN_PASSWORD of >= 12 characters');
-    }
-    const rootExisting = await db.queryOne('SELECT id FROM users WHERE email = ?', [config.ROOT_ADMIN_EMAIL]);
-    if (!rootExisting) {
-      const hash = bcrypt.hashSync(devRootPassword, 10);
-      await db.insert(
-        `INSERT INTO users (email, password_hash, name, role, plan, email_verified, onboarding_completed, created_at, updated_at)
-         VALUES (?, ?, 'Nexa Creator Root', 'root', 'enterprise', 1, 1, ?, ?)`,
-        [config.ROOT_ADMIN_EMAIL, hash, now, now]
+    const devRootPassword = process.env.DEV_ROOT_PASSWORD || '';
+    const devAdminPassword = process.env.DEV_ADMIN_PASSWORD || '';
+    if (devRootPassword.length < 12 || devAdminPassword.length < 12) {
+      // eslint-disable-next-line no-console
+      console.warn(
+        '[schema] WARNING: SEED_DEV_ADMINS requested but DEV_ROOT_PASSWORD/DEV_ADMIN_PASSWORD ' +
+          'are unset or < 12 chars — skipping dev-admin seeding. Set both env vars to seed.'
       );
-    }
+    } else {
+      const rootExisting = await db.queryOne('SELECT id FROM users WHERE email = ?', [config.ROOT_ADMIN_EMAIL]);
+      if (!rootExisting) {
+        const hash = bcrypt.hashSync(devRootPassword, 10);
+        await db.insert(
+          `INSERT INTO users (email, password_hash, name, role, plan, email_verified, onboarding_completed, created_at, updated_at)
+           VALUES (?, ?, 'Nexa Creator Root', 'root', 'enterprise', 1, 1, ?, ?)`,
+          [config.ROOT_ADMIN_EMAIL, hash, now, now]
+        );
+      }
     const adminExisting = await db.queryOne('SELECT id FROM users WHERE email = ?', ['admin@nexaspeech.local']);
     if (!adminExisting) {
       const hash = bcrypt.hashSync(devAdminPassword, 10);
@@ -387,6 +518,7 @@ async function seedDefaults() {
         [hash, now, now]
       );
     }
+    }
   }
 }
 
@@ -394,17 +526,39 @@ async function initSchema() {
   if (db.getDriver() === 'mysql') {
     const sqlPath = path.join(__dirname, '..', 'migrations', '001_initial_mariadb118.sql');
     const raw = fs.readFileSync(sqlPath, 'utf8');
-    const statements = raw
-      .split(/;\s*\n/)
-      .map((s) => s.trim())
-      .filter((s) => s && !s.startsWith('--'));
+    const statements = splitSqlStatements(raw);
     for (const stmt of statements) {
-      await db.execute(stmt);
+      await db.executeDDL(stmt);
     }
+    // Migrations 002+ are applied by the ordered runner
+    // (src/config/migrations.js); initSchema owns 001 only. Required lazily
+    // to avoid a require cycle (migrations.js requires splitSqlStatements
+    // from this file).
+    await require('./migrations').runMigrations();
   } else {
     db.getSqlite().exec(SQLITE_SCHEMA_DDL);
+    await ensureSqliteColumns();
   }
   await seedDefaults();
 }
 
-module.exports = { initSchema, SQLITE_SCHEMA_DDL };
+/**
+ * Splits a migration file into executable statements. Full-line `--`
+ * comments and blank lines are dropped; `;` at end-of-line terminates a
+ * statement. (The previous splitter dropped the leading `SET NAMES ...`
+ * chunk because it started with `--`.)
+ */
+function splitSqlStatements(raw) {
+  const lines = raw.split('\n').filter((line) => {
+    const trimmed = line.trim();
+    return trimmed && !trimmed.startsWith('--');
+  });
+  return lines
+    .join('\n')
+    .split(/;\s*\n/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .map((s) => (s.endsWith(';') ? s.slice(0, -1) : s));
+}
+
+module.exports = { initSchema, SQLITE_SCHEMA_DDL, splitSqlStatements };

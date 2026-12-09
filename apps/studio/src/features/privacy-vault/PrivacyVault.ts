@@ -38,6 +38,9 @@ function openVaultDb(): Promise<IDBDatabase | null> {
 }
 
 export async function saveClipToVault(item: VaultClipItem): Promise<void> {
+  // Opt-out gate: when the user turns Vault saving off in the Device AI &
+  // Privacy Vault panel, syntheses are no longer accumulated silently.
+  if (!isVaultSavingEnabled()) return;
   fallbackClips.set(item.id, item);
   const db = await openVaultDb();
   if (!db) return;
@@ -62,6 +65,51 @@ export async function listVaultClips(): Promise<VaultClipItem[]> {
       resolve(items.sort((a, b) => b.createdAt.localeCompare(a.createdAt)));
     };
     req.onerror = () => resolve(Array.from(fallbackClips.values()));
+  });
+}
+
+const VAULT_SAVE_KEY = 'nexaspeech_vault_save_enabled';
+
+/** Clips are saved by default; the user can opt out in the Vault panel. */
+export function isVaultSavingEnabled(): boolean {
+  if (typeof localStorage === 'undefined') return true;
+  try {
+    return localStorage.getItem(VAULT_SAVE_KEY) !== 'false';
+  } catch {
+    return true;
+  }
+}
+
+export function setVaultSavingEnabled(enabled: boolean): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    localStorage.setItem(VAULT_SAVE_KEY, enabled ? 'true' : 'false');
+  } catch {
+    /* storage unavailable — saving stays enabled */
+  }
+}
+
+export async function deleteVaultClip(id: string): Promise<void> {
+  fallbackClips.delete(id);
+  const db = await openVaultDb();
+  if (!db) return;
+  await new Promise<void>((resolve) => {
+    const tx = db.transaction(STORE_NAME, 'readwrite');
+    tx.objectStore(STORE_NAME).delete(id);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => resolve();
+  });
+}
+
+export async function clearVaultClips(): Promise<void> {
+  fallbackClips.clear();
+  const db = await openVaultDb();
+  if (!db) return;
+  await new Promise<void>((resolve) => {
+    const tx = db.transaction(STORE_NAME, 'readwrite');
+    tx.objectStore(STORE_NAME).clear();
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => resolve();
   });
 }
 

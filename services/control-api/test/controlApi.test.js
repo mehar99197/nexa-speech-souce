@@ -4,9 +4,16 @@ process.env.NODE_ENV = 'test';
 process.env.DB_DRIVER = 'sqlite';
 process.env.SQLITE_PATH = ':memory:';
 process.env.UV_THREADPOOL_SIZE = '2';
+// SECURITY (round 2, N-01): schema.js no longer ships literal dev passwords.
+// The seeded dev-admin passwords are TEST FIXTURES set here, in the test
+// harness only — they never leave this file and must never be reused as
+// real deployment credentials.
+process.env.DEV_ROOT_PASSWORD = 'NexaRoot!2026';
+process.env.DEV_ADMIN_PASSWORD = 'NexaAdmin!2026';
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -57,12 +64,16 @@ async function api(method, urlPath, { token, body, headers = {} } = {}) {
   return { status: resp.status, headers: resp.headers, data };
 }
 
-async function workerApi(workerId, method, urlPath, payloadObj) {
+async function workerApi(workerId, method, urlPath, payloadObj, { nonce, ts } = {}) {
   const rawStr = JSON.stringify(payloadObj);
-  const ts = Math.floor(Date.now() / 1000);
+  const tsSec = ts ?? Math.floor(Date.now() / 1000);
+  // SECURITY (round 2, N-12): every worker request carries a fresh nonce,
+  // signed into the canonical string; the server rejects replays.
+  const nonceValue = nonce ?? require('node:crypto').randomBytes(16).toString('hex');
   const sig = computeWorkerSignature({
     workerId,
-    timestampSec: ts,
+    nonce: nonceValue,
+    timestampSec: tsSec,
     method,
     path: urlPath,
     rawBodyBuf: Buffer.from(rawStr, 'utf8'),
@@ -73,7 +84,8 @@ async function workerApi(workerId, method, urlPath, payloadObj) {
     headers: {
       'content-type': 'application/json',
       'x-nexa-worker-id': workerId,
-      'x-nexa-worker-ts': String(ts),
+      'x-nexa-worker-ts': String(tsSec),
+      'x-nexa-worker-nonce': nonceValue,
       'x-nexa-worker-sig': sig,
     },
     body: rawStr,
@@ -422,6 +434,15 @@ test('Consent gate (422 CONSENT_REQUIRED), Idempotency-Key deduplication, partia
       r2_key: `renders/${jobId}/scene_${sIdx}.mp4`,
     });
   }
+  // Phase 2 compose stage: after the last scene checkpoints the job is
+  // `composing` (not `completed`) until the worker calls /complete, so a
+  // multi-scene job never advertises scene N's file as "the" output.
+  const composingJob = await api('GET', `/api/v1/jobs/${jobId}`, { token: userToken });
+  assert.equal(composingJob.data.data.job.status, 'composing');
+  const done = await workerApi('gpu-node-main', 'POST', `/api/worker/leases/${jobId}/complete`, {
+    output_r2_key: `renders/${jobId}/scene_9.mp4`,
+  });
+  assert.equal(done.status, 200);
   const finalJob = await api('GET', `/api/v1/jobs/${jobId}`, { token: userToken });
   assert.equal(finalJob.data.data.job.status, 'completed');
   assert.equal(finalJob.data.data.job.progress_pct, 100);
@@ -485,7 +506,10 @@ test('Polymorphic TTS, nxs_live_* Developer API, MCP JSON-RPC, Scribe PII Redact
   assert.ok(mcpCall.data.result.content[0].text.includes('requestId'));
 
   // Scribe PII redaction
-  const scribe = await api('POST', '/api/v1/scribe/transcribe', {
+  // Scribe (Phase 2): typed text is NOT audio — the old
+  // `simulated_audio_text` path is rejected, and real audio is queued as
+  // an async STT job (transcript is produced by the GPU worker, not here).
+  const scribeTyped = await api('POST', '/api/v1/scribe/transcribe', {
     token: userToken,
     body: {
       simulated_audio_text: 'Email ceo@nexaspeech.com or SSN 123-45-6789 immediately.',
@@ -493,9 +517,33 @@ test('Polymorphic TTS, nxs_live_* Developer API, MCP JSON-RPC, Scribe PII Redact
       keyterms: ['NexaSpeech'],
     },
   });
-  assert.equal(scribe.status, 200);
-  assert.ok(scribe.data.data.transcript.includes('[REDACTED:EMAIL]'));
-  assert.ok(scribe.data.data.transcript.includes('[REDACTED:SSN]'));
+  assert.equal(scribeTyped.status, 400);
+  assert.equal(scribeTyped.data.error.code, 'AUDIO_REQUIRED');
+
+  // A foreign user's R2 key is rejected (no cross-user audio access).
+  const scribeForeign = await api('POST', '/api/v1/scribe/transcribe', {
+    token: userToken,
+    body: { audio_r2_key: 'uploads/u_999999/audio.wav', entity_redaction: true },
+  });
+  assert.equal(scribeForeign.status, 403);
+
+  // A valid own-user audio key enqueues an STT job (202, transcript null
+  // until the worker transcribes it). The studio_pro user id is resolved
+  // from the login response's user object.
+  const studioUserId = login.data.data.user.id;
+  const scribe = await api('POST', '/api/v1/scribe/transcribe', {
+    token: userToken,
+    body: {
+      audio_r2_key: `uploads/u_${studioUserId}/meeting.wav`,
+      entity_redaction: true,
+      keyterms: ['NexaSpeech'],
+    },
+  });
+  assert.equal(scribe.status, 202);
+  assert.equal(scribe.data.data.stt_status, 'queued');
+  assert.equal(scribe.data.data.transcript, null);
+  assert.ok(scribe.data.data.job_id);
+  assert.ok(scribe.data.data.sse_url.includes(scribe.data.data.job_id));
 
   // Directed-Graph Conversational Agent (Web/Widget/LiveKit/SIP/WhatsApp — rejects Twilio)
   const badTwilioAgent = await api('POST', '/api/v1/agents/workflows', {
@@ -713,8 +761,33 @@ test('Backend contract gaps: 15m access TTL, /license/token, /device/handoff, vi
   assert.equal(payload.exp - payload.iat, 900);
 
   // 2. POST /api/license/token mints a verifiable 15m Ed25519 license JWT
-  const lic = await api('POST', '/api/license/token', {
+  // — device-bound (Phase 2): an access JWT with an arbitrary fingerprint
+  // is rejected; the caller must present a paired device token whose
+  // fingerprint matches the device row.
+  const unpairedLic = await api('POST', '/api/license/token', {
     token: userToken,
+    body: { deviceFingerprint: 'test_desktop_fp_01' },
+  });
+  assert.equal(unpairedLic.status, 403);
+
+  const licCode = await api('POST', '/api/device/code', {
+    body: { deviceFingerprint: 'test_desktop_fp_01', deviceName: 'License Test Desktop' },
+  });
+  assert.equal(licCode.status, 201);
+  const licApprove = await api('POST', '/api/device/approve', {
+    token: userToken,
+    body: { userCode: licCode.data.data.userCode },
+  });
+  assert.equal(licApprove.status, 200);
+  const licPoll = await api('POST', '/api/device/poll', {
+    body: { deviceCode: licCode.data.data.deviceCode, deviceFingerprint: 'test_desktop_fp_01' },
+  });
+  assert.equal(licPoll.status, 200);
+  const deviceToken = licPoll.data.data.deviceToken;
+  assert.match(deviceToken, /^ndt_/);
+
+  const lic = await api('POST', '/api/license/token', {
+    token: deviceToken,
     body: { deviceFingerprint: 'test_desktop_fp_01' },
   });
   assert.equal(lic.status, 200);
@@ -882,4 +955,221 @@ test('Backend contract gaps: 15m access TTL, /license/token, /device/handoff, vi
     body: { id: 'evt_test_disabled_1', type: 'checkout.session.completed' },
   });
   assert.equal(oldHook.status, 404);
+});
+
+// ---------------------------------------------------------------------------
+// Overnight DSA (Phase 2) regression tests — ledger aggregate, split
+// lease-claim, capability filtering, batched enqueue, aggregate checkpoint.
+// ---------------------------------------------------------------------------
+
+async function dsaRegister(email) {
+  const reg = await api('POST', '/api/auth/register', {
+    body: { email, password: 'StrongPassword!123', name: 'DSA Bench' },
+  });
+  assert.equal(reg.status, 201);
+  return reg.data.data.user.id;
+}
+
+function dsaSeedLedgerRows(userId, n) {
+  const sqlite = db.getSqlite();
+  const now = new Date().toISOString();
+  sqlite.exec('BEGIN');
+  const stmt = sqlite.prepare(
+    'INSERT INTO ai_usage_ledger (user_id, entry_type, modality, units, provider_id, job_id, note, created_at) VALUES (?, ?, ?, ?, NULL, NULL, ?, ?)'
+  );
+  // Deterministic mix: grant 1,000,000, then alternating hold/refund/settle.
+  stmt.run(userId, 'admin_grant', 'all', 1000000, 'dsa-seed', now);
+  let held = 0;
+  let refunded = 0;
+  let settled = 0;
+  for (let i = 0; i < n; i += 1) {
+    const kind = i % 3;
+    if (kind === 0) { stmt.run(userId, 'hold', 'avatar_video', -10, 'dsa-seed', now); held += 10; }
+    else if (kind === 1) { stmt.run(userId, 'refund', 'avatar_video', 10, 'dsa-seed', now); refunded += 10; }
+    else { stmt.run(userId, 'settle', 'avatar_video', 10, 'dsa-seed', now); settled += 10; }
+  }
+  sqlite.exec('COMMIT');
+  return { granted: 1000000 + 25000, held, settled, refunded }; // +25k register grant (security round 2 cut the starter grant 250k -> 25k, N-10)
+}
+
+function dsaSeedJobs(userId, n, modality, prefix) {
+  const sqlite = db.getSqlite();
+  const now = new Date().toISOString();
+  sqlite.exec('BEGIN');
+  const j = sqlite.prepare(
+    "INSERT INTO render_jobs (id, user_id, project_id, modality, status, idempotency_key, priority, progress_pct, total_scenes, completed_scenes, payload_json, created_at, updated_at) VALUES (?, ?, NULL, ?, 'queued', NULL, 10, 0, 1, 0, '{}', ?, ?)"
+  );
+  const s = sqlite.prepare(
+    'INSERT INTO render_job_scenes (job_id, scene_idx, scene_id, content_hash, units, status, updated_at) VALUES (?, 0, ?, ?, 100, ?, ?)'
+  );
+  for (let i = 0; i < n; i += 1) {
+    const id = `${prefix}_${String(i).padStart(5, '0')}`;
+    j.run(id, userId, modality, now, now);
+    s.run(id, 'scene_1', `hash_${prefix}_${i}`, 'queued', now);
+  }
+  sqlite.exec('COMMIT');
+}
+
+test('DSA: ledger GROUP BY aggregate matches the old JS-sum semantics at 10k rows', async () => {
+  const userId = await dsaRegister(`dsa-ledger-${crypto.randomUUID().slice(0, 8)}@nexaspeech.test`);
+  const expected = dsaSeedLedgerRows(userId, 10000);
+  UsageLedger._invalidateSummaryCache(userId);
+  const t0 = Date.now();
+  const summary = await UsageLedger.summaryForUser(userId);
+  const elapsedMs = Date.now() - t0;
+  assert.equal(summary.granted, expected.granted);
+  assert.equal(summary.held, expected.held);
+  assert.equal(summary.settled, expected.settled);
+  assert.equal(summary.refunded, expected.refunded);
+  assert.equal(summary.netConsumed, Math.max(0, expected.held - expected.refunded));
+  // GROUP BY + covering index: ~1.5 ms median at 10k rows on this VM; the
+  // old full-table JS sum was ~11 ms. 100 ms is a generous guard band.
+  assert.ok(elapsedMs < 100, `summaryForUser took ${elapsedMs} ms at 10k rows`);
+});
+
+test('DSA: quota gate still enforced by the aggregate hold path', async () => {
+  const userId = await dsaRegister(`dsa-quota-${crypto.randomUUID().slice(0, 8)}@nexaspeech.test`);
+  await UsageLedger.setQuotas(userId, { softLimitUnits: 100, hardLimitUnits: 200 });
+  await assert.rejects(
+    db.withTransaction((tx) => UsageLedger.holdUnitsInTx(tx, {
+      userId, modality: 'avatar_video', units: 201, jobId: 'job_dsa_quota',
+    })),
+    (err) => err.code === 'QUOTA_EXCEEDED'
+  );
+  // A hold within the ceiling succeeds and the summary cache invalidates.
+  const before = await UsageLedger.summaryForUser(userId);
+  await db.withTransaction((tx) => UsageLedger.holdUnitsInTx(tx, {
+    userId, modality: 'avatar_video', units: 100, jobId: 'job_dsa_quota_ok',
+  }));
+  const after = await UsageLedger.summaryForUser(userId);
+  assert.equal(after.held, before.held + 100);
+});
+
+test('DSA: split lease-claim probes use covering indexes (EXPLAIN) and reclaim expired leases', async () => {
+  const userId = await dsaRegister(`dsa-claim-${crypto.randomUUID().slice(0, 8)}@nexaspeech.test`);
+  dsaSeedJobs(userId, 100, 'avatar_video', 'dsaq');
+  const sqlite = db.getSqlite();
+  const queuedPlan = sqlite.prepare(
+    "EXPLAIN QUERY PLAN SELECT * FROM render_jobs WHERE status='queued' ORDER BY priority ASC, created_at ASC, id ASC LIMIT 2"
+  ).all().map((r) => r.detail).join(' | ');
+  assert.match(queuedPlan, /USING INDEX idx_jobs_claim_queued/);
+  assert.doesNotMatch(queuedPlan, /TEMP B-TREE/);
+  const ledgerPlan = sqlite.prepare(
+    'EXPLAIN QUERY PLAN SELECT entry_type, SUM(units) FROM ai_usage_ledger WHERE user_id = 1 GROUP BY entry_type'
+  ).all().map((r) => r.detail).join(' | ');
+  assert.match(ledgerPlan, /USING COVERING INDEX idx_ledger_cover/);
+  assert.doesNotMatch(ledgerPlan, /TEMP B-TREE/);
+  const scenePlan = sqlite.prepare(
+    "EXPLAIN QUERY PLAN SELECT content_hash, r2_key, job_id FROM render_job_scenes WHERE content_hash='x' AND status='completed' AND r2_key IS NOT NULL"
+  ).all().map((r) => r.detail).join(' | ');
+  assert.match(scenePlan, /USING INDEX idx_scene_hash/);
+  assert.match(RenderJobQueue.MARIA_CLAIM_QUEUED_SQL, /FOR UPDATE SKIP LOCKED/i);
+  assert.match(RenderJobQueue.MARIA_CLAIM_EXPIRED_SQL, /FOR UPDATE SKIP LOCKED/i);
+
+  // Expired lease is reclaimable by the second probe.
+  const expiredId = 'dsa_expired_lease_1';
+  const past = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+  const now = new Date().toISOString();
+  await db.execute(
+    "INSERT INTO render_jobs (id, user_id, modality, status, priority, lease_expires_at, progress_pct, total_scenes, completed_scenes, payload_json, created_at, updated_at) VALUES (?, ?, 'avatar_video', 'leased', 10, ?, 0, 1, 0, '{}', ?, ?)",
+    [expiredId, userId, past, now, now]
+  );
+  await db.execute(
+    "INSERT INTO render_job_scenes (job_id, scene_idx, scene_id, content_hash, units, status, updated_at) VALUES (?, 0, 'scene_1', 'hash_expired', 100, 'queued', ?)",
+    [expiredId, now]
+  );
+  // Drain queued jobs (20 per claim) until the expired lease surfaces.
+  const seen = new Set();
+  for (let round = 0; round < 8 && !seen.has(expiredId); round += 1) {
+    const claimed = await RenderJobQueue.claimLeases({ workerId: `dsa-w${round}`, capabilities: [], limit: 20 });
+    for (const c of claimed) seen.add(c.job_id);
+    if (claimed.length === 0) break;
+  }
+  assert.ok(seen.has(expiredId), `expired lease ${expiredId} must be reclaimable`);
+});
+
+test('DSA: tts-only worker claims tts jobs queued behind avatar jobs (starvation regression)', async () => {
+  const userId = await dsaRegister(`dsa-starve-${crypto.randomUUID().slice(0, 8)}@nexaspeech.test`);
+  for (let i = 0; i < 10; i += 1) {
+    await RenderJobQueue.enqueueJob({
+      userId, modality: 'avatar_video', priority: 1,
+      scenes: [{ scene_id: 's1', text: `Avatar blocker job ${i} ${crypto.randomUUID()}`, units: 20 }],
+    });
+  }
+  const ttsIds = [];
+  for (let i = 0; i < 5; i += 1) {
+    const { job } = await RenderJobQueue.enqueueJob({
+      userId, modality: 'tts', priority: 10,
+      scenes: [{ scene_id: 's1', text: `TTS job ${i} ${crypto.randomUUID()}`, units: 20 }],
+    });
+    ttsIds.push(job.id);
+  }
+  // The old LIMIT-then-filter claimed 0 here (10 avatar jobs filled the
+  // 3x window ahead of every tts job). The SQL filter must return tts.
+  const claimed = await RenderJobQueue.claimLeases({ workerId: 'dsa-tts-only', capabilities: ['tts'], limit: 2 });
+  assert.equal(claimed.length, 2);
+  assert.ok(claimed.every((c) => c.modality === 'tts'));
+  assert.ok(claimed.every((c) => ttsIds.includes(c.job_id)));
+});
+
+test('DSA: enqueue with 10k-job history stays fast and the scene cache hits across jobs', async () => {
+  const userId = await dsaRegister(`dsa-enq-${crypto.randomUUID().slice(0, 8)}@nexaspeech.test`);
+  dsaSeedJobs(userId, 10000, 'avatar_video', 'dsah');
+  const t0 = Date.now();
+  const { job } = await RenderJobQueue.enqueueJob({
+    userId, modality: 'tts',
+    scenes: Array.from({ length: 10 }, (_, i) => ({
+      scene_id: `s${i + 1}`, text: `Fresh enqueue scene ${i} ${crypto.randomUUID()}`, units: 20,
+    })),
+  });
+  const elapsedMs = Date.now() - t0;
+  assert.equal(job.total_scenes, 10);
+  // Old per-scene lookup: ~137 ms at 10k history (extrapolated); batched
+  // hash-first lookup is ~1 ms. 100 ms is a generous guard band.
+  assert.ok(elapsedMs < 100, `10-scene enqueue took ${elapsedMs} ms at 10k-job history`);
+
+  // Cache hit: render job A's scene, then the identical scene in job B is
+  // pre-completed at 0 units (same user, hash-first lookup).
+  const sceneText = `Cache hit probe ${crypto.randomUUID()}`;
+  const jobA = await RenderJobQueue.enqueueJob({
+    userId, modality: 'avatar_video',
+    scenes: [{ scene_id: 's1', text: sceneText, units: 20 }],
+  });
+  const heldBefore = (await UsageLedger.summaryForUser(userId)).held;
+  await RenderJobQueue.checkpointScene({
+    jobId: jobA.job.id, sceneIdx: 0, r2Key: `renders/${jobA.job.id}/scene_0.mp4`,
+  });
+  const jobB = await RenderJobQueue.enqueueJob({
+    userId, modality: 'avatar_video',
+    scenes: [{ scene_id: 's1', text: sceneText, units: 20 }],
+  });
+  assert.equal(jobB.scenes[0].status, 'completed');
+  assert.equal(jobB.scenes[0].r2_key, `renders/${jobA.job.id}/scene_0.mp4`);
+  assert.equal(jobB.job.status, 'completed');
+  const heldAfter = (await UsageLedger.summaryForUser(userId)).held;
+  assert.equal(heldAfter, heldBefore, 'cached scene must not hold new units');
+});
+
+test('DSA: checkpointScene aggregate counts a 50-scene job correctly', async () => {
+  const userId = await dsaRegister(`dsa-ckpt-${crypto.randomUUID().slice(0, 8)}@nexaspeech.test`);
+  const { job } = await RenderJobQueue.enqueueJob({
+    userId, modality: 'avatar_video',
+    scenes: Array.from({ length: 50 }, (_, i) => ({
+      scene_id: `scene_${i + 1}`, text: `Checkpoint scene ${i} ${crypto.randomUUID()}`, units: 20,
+    })),
+  });
+  let outcome;
+  for (let i = 0; i < 50; i += 1) {
+    outcome = await RenderJobQueue.checkpointScene({
+      jobId: job.id, sceneIdx: i, r2Key: `renders/${job.id}/scene_${i}.mp4`,
+    });
+  }
+  assert.equal(outcome.isDone, true);
+  assert.equal(outcome.completedCount, 50);
+  assert.equal(outcome.pct, 100);
+  const fetched = await RenderJobQueue.getJobWithScenes(job.id);
+  // MERGE FIX (merge 4): the backend state machine lands the job in
+  // 'composing' after the last checkpoint; /complete moves it to 'completed'.
+  assert.equal(fetched.job.status, 'composing');
+  assert.equal(fetched.job.completed_scenes, 50);
 });

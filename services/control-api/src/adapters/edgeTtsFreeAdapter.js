@@ -1,6 +1,7 @@
 'use strict';
 
 const crypto = require('node:crypto');
+const { buildUnsignedManifest, signManifest } = require('../utils/c2pa');
 
 /**
  * Generates a real playable 24 kHz 16-bit mono RIFF WAV buffer with prosody
@@ -46,6 +47,21 @@ function synthesizePlayableSpeechWav({
   const totalMs = Math.min(12000, Math.max(300, cursorMs));
   const numSamples = Math.floor((totalMs / 1000) * sampleRate);
   const floatSamples = new Float32Array(numSamples);
+
+  // Word timestamps must live INSIDE the rendered waveform: when the text
+  // is long enough to hit the 12 s cap, the uncapped cursor runs far past
+  // totalMs (a 2800-char chunk's words ended at ~136 s while the WAV was
+  // 12 s). Scale timestamps onto the capped timeline so they stay
+  // monotonic and stitching offsets stay consistent. Without this, a
+  // stitched multi-chunk response had chunk N+1's words starting BEFORE
+  // chunk N's last word ended.
+  if (cursorMs > totalMs) {
+    const scale = totalMs / cursorMs;
+    for (const wt of wordTimestamps) {
+      wt.start_ms = Math.round(wt.start_ms * scale);
+      wt.end_ms = Math.round(wt.end_ms * scale);
+    }
+  }
 
   for (let wIdx = 0; wIdx < wordTimestamps.length; wIdx += 1) {
     const wt = wordTimestamps[wIdx];
@@ -109,21 +125,27 @@ function synthesizePlayableSpeechWav({
     wavBuffer.writeInt16LE(Math.round(floatSamples[i] * 32767), 44 + i * 2);
   }
 
+  // SECURITY (round 2, C2PA honesty): the manifest is UNSIGNED unless a
+  // C2PA signing key is configured (see utils/c2pa.js). It carries a content
+  // hash only and is labelled as such — it never claims `"alg": "Ed25519"`.
   const c2paManifest = signWithC2pa
-    ? {
-        claim_generator: 'NexaSpeech Control Plane/1.0.0',
-        alg: 'Ed25519',
-        asset_sha256: crypto.createHash('sha256').update(wavBuffer).digest('hex'),
-        softwareAgent: `NexaSpeech (${modelId})`,
-        digitalSourceType: 'http://cv.iptc.org/newscodes/digitalsourcetype/trainedAlgorithmicMedia',
-      }
+    ? signManifest(
+        buildUnsignedManifest({
+          assetSha256: crypto.createHash('sha256').update(wavBuffer).digest('hex'),
+          claimGenerator: 'NexaSpeech Control Plane/1.0.0',
+          softwareAgent: `NexaSpeech (${modelId})`,
+        })
+      )
     : null;
 
   return {
     requestId: `req_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`,
     audioBase64: wavBuffer.toString('base64'),
     mimeType: 'audio/wav',
-    durationMs: cursorMs,
+    // Duration reported is the ACTUAL rendered waveform length (capped at
+    // 12 s), and word timestamps are scaled onto that same capped
+    // timeline — neither may run past the end of the audio.
+    durationMs: totalMs,
     wordTimestamps,
     actingTagsApplied: actingTags,
     c2paManifest,

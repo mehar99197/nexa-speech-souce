@@ -10,6 +10,8 @@ import {
   HyperframesPlayer,
 } from '@nexaspeech/hyperframes-engine';
 import { studioApi, getStoredToken } from '../../lib/api';
+import { buildRenderIdempotencyKey } from '../../lib/renderIdempotency';
+import { usePersistentState, readPersisted, writePersisted } from '../../lib/usePersistentState';
 import { EmptyState, ProgressBar } from '../../components/StateViews';
 
 export interface AvatarItem {
@@ -20,41 +22,124 @@ export interface AvatarItem {
   expected_consent_phrase?: string;
 }
 
-export function StudioV4Editor({ avatars }: { avatars: AvatarItem[] }) {
-  const [projectId] = useState(() => crypto.randomUUID());
-  const [title, setTitle] = useState('NexaSpeech 4K Product Launch');
-  const [resolution, setResolution] = useState<'720p' | '1080p' | '2k' | '4k'>('4k');
-  const [aspectRatio, setAspectRatio] = useState<'16:9' | '9:16' | '1:1'>('16:9');
-  const [avatarEngine, setAvatarEngine] = useState<(typeof AVATAR_ENGINES)[number]>('nexa_avatar_iv_quality');
-  const [selectedAvatarId, setSelectedAvatarId] = useState('av_stock_sophia_4k');
-  const [captionTemplateId, setCaptionTemplateId] = useState(CAPTION_TEMPLATES[0].id);
-  const [lowerThirdId, setLowerThirdId] = useState(LOWER_THIRD_TEMPLATES[0].id);
-  const [speakerTitle, setSpeakerTitle] = useState('Ahmad Nawaz');
-  const [speakerRole, setSpeakerRole] = useState('Creator, NexaSpeech Studio');
+const DRAFT_STORAGE_KEY = 'nexaspeech.studio_v4.draft.v1';
+const PROJECT_ID_KEY = 'nexaspeech.studio_v4.project_id.v1';
+const ACTIVE_JOB_KEY = 'nexaspeech.studio_v4.active_job_id.v1';
+
+const DEFAULT_SCENES = [
+  {
+    scene_id: 'scene_1',
+    text: '[excited] Welcome to NexaSpeech Studio v4 with true 4K Hyperframes kinetic captions!',
+    voice_id: 'voice_aria_v4',
+  },
+  {
+    scene_id: 'scene_2',
+    text: 'Every scene boundary snaps directly to word timestamps with atomic render checkpointing.',
+    voice_id: 'voice_aria_v4',
+  },
+];
+
+/**
+ * Studio-side render estimate (units per scene by resolution). This is an
+ * ESTIMATE shown before commit — the server confirms the final hold when the
+ * render is enqueued. There is no server quote endpoint yet; see
+ * frontend-backend-contract.md (`POST /api/v1/jobs/quote`).
+ */
+export const ESTIMATE_UNITS_PER_SCENE: Record<string, number> = {
+  '720p': 80,
+  '1080p': 160,
+  '2k': 320,
+  '4k': 640,
+};
+
+export function estimateRenderUnits(sceneCount: number, resolution: string): number {
+  return sceneCount * (ESTIMATE_UNITS_PER_SCENE[resolution] ?? ESTIMATE_UNITS_PER_SCENE['1080p']);
+}
+
+interface DraftState {
+  title: string;
+  resolution: '720p' | '1080p' | '2k' | '4k';
+  aspectRatio: '16:9' | '9:16' | '1:1';
+  avatarEngine: (typeof AVATAR_ENGINES)[number];
+  selectedAvatarId: string;
+  captionTemplateId: string;
+  lowerThirdId: string;
+  speakerTitle: string;
+  speakerRole: string;
+  scenes: Array<{ scene_id: string; text: string; voice_id: string }>;
+}
+
+const DEFAULT_DRAFT: DraftState = {
+  title: 'NexaSpeech 4K Product Launch',
+  resolution: '4k',
+  aspectRatio: '16:9',
+  avatarEngine: 'nexa_avatar_iv_quality',
+  selectedAvatarId: 'av_stock_sophia_4k',
+  captionTemplateId: CAPTION_TEMPLATES[0].id,
+  lowerThirdId: LOWER_THIRD_TEMPLATES[0].id,
+  speakerTitle: '',
+  speakerRole: 'Creator, NexaSpeech Studio',
+  scenes: DEFAULT_SCENES,
+};
+
+interface ActiveJob {
+  job_id: string;
+  status: string;
+  progress_pct: number;
+  routedProvider?: string;
+  output_r2_key?: string | null;
+  preview_url?: string | null;
+}
+
+const TERMINAL_JOB = new Set(['completed', 'failed', 'partial_failed', 'cancelled', 'refunded']);
+
+export function StudioV4Editor({ avatars, quotaAvailable }: { avatars: AvatarItem[]; quotaAvailable?: number | null }) {
+  // The project id is stable across reloads so the idempotency key for an
+  // unchanged draft stays the same — a new id per reload would defeat it.
+  const [projectId] = useState(() => {
+    const stored = readPersisted<string>(PROJECT_ID_KEY);
+    if (stored) return stored;
+    const id = crypto.randomUUID();
+    writePersisted(PROJECT_ID_KEY, id);
+    return id;
+  });
+  const [draft, setDraft] = usePersistentState<DraftState>(DRAFT_STORAGE_KEY, DEFAULT_DRAFT);
+  const { title, resolution, aspectRatio, avatarEngine, selectedAvatarId, captionTemplateId, lowerThirdId, speakerTitle, speakerRole, scenes } =
+    draft;
+  const patchDraft = (patch: Partial<DraftState>) => setDraft((prev) => ({ ...prev, ...patch }));
+
   const [playingPreview, setPlayingPreview] = useState(false);
   const [scrubMs, setScrubMs] = useState(650);
 
-  const [scenes, setScenes] = useState([
-    {
-      scene_id: 'scene_1',
-      text: '[excited] Welcome to NexaSpeech Studio v4 with true 4K Hyperframes kinetic captions!',
-      voice_id: 'voice_aria_v4',
-    },
-    {
-      scene_id: 'scene_2',
-      text: 'Every scene boundary snaps directly to word timestamps with atomic render checkpointing.',
-      voice_id: 'voice_aria_v4',
-    },
-  ]);
-
   const [saveInfo, setSaveInfo] = useState<string>('');
   const [renderError, setRenderError] = useState<string>('');
-  const [activeJob, setActiveJob] = useState<{
-    job_id: string;
-    status: string;
-    progress_pct: number;
-    routedProvider?: string;
-  } | null>(null);
+  const [activeJob, setActiveJob] = useState<ActiveJob | null>(null);
+  const [jobRestoring, setJobRestoring] = useState(false);
+  const [rendering, setRendering] = useState(false);
+  const [confirmOpen, setConfirmOpen] = useState(false);
+
+  // Restore the active job banner from the server on mount: the last job id
+  // is persisted locally, the status/progress/output come from the API.
+  useEffect(() => {
+    const storedJobId = readPersisted<string>(ACTIVE_JOB_KEY);
+    if (!storedJobId || !getStoredToken()) return;
+    setJobRestoring(true);
+    void studioApi<{ job: ActiveJob }>(`/api/v1/jobs/${storedJobId}`).then((res) => {
+      setJobRestoring(false);
+      if (res.ok && res.data?.job) {
+        const job = res.data.job;
+        setActiveJob({
+          job_id: job.job_id || storedJobId,
+          status: job.status,
+          progress_pct: Number(job.progress_pct ?? 0),
+          output_r2_key: job.output_r2_key ?? null,
+          preview_url: job.preview_url ?? null,
+        });
+      } else if (res.status === 404) {
+        writePersisted(ACTIVE_JOB_KEY, null);
+      }
+    });
+  }, []);
 
   const timedWords = useMemo(() => {
     const allWords = scenes
@@ -71,8 +156,11 @@ export function StudioV4Editor({ avatars }: { avatars: AvatarItem[] }) {
   }, [scenes]);
 
   const draftObject: TextDraftV4 = useMemo(() => {
+    // Script ids are scene-scoped (`scene_1`, `scene_2`, …) — the old
+    // per-scene `w_{idx+1}` ids collided with the global word ids in
+    // `timedWords`. Alignments reference the same scene-scoped ids.
     const scriptElements = scenes.map((sc, idx) => ({
-      script_id: `w_${idx + 1}`,
+      script_id: `scene_${idx + 1}`,
       speaker_voice_id: sc.voice_id,
       text: sc.text,
       acting_tags: sc.text.match(/\[[a-zA-Z_]+\]/g) || [],
@@ -82,8 +170,8 @@ export function StudioV4Editor({ avatars }: { avatars: AvatarItem[] }) {
         sc.scene_id,
         {
           alignment_info: {
-            start: { script_id: `w_${idx + 1}` },
-            end: { script_id: `w_${idx + 1}` },
+            start: { script_id: `scene_${idx + 1}` },
+            end: { script_id: `scene_${idx + 1}` },
           },
         },
       ])
@@ -98,14 +186,9 @@ export function StudioV4Editor({ avatars }: { avatars: AvatarItem[] }) {
         fps: 60,
         sign_with_c2pa: true,
       },
-      metadata: [
-        {
-          element_id: 'el_timeline_1',
-          type: 'tts',
-          url: 'https://media.nexaspeech.local/renders/preview_track.wav',
-          word_timestamps: timedWords,
-        },
-      ],
+      // No preview-track URL until a real render exists: a fabricated
+      // `media.nexaspeech.local` URL must never be persisted into a draft.
+      metadata: [],
       text_draft: {
         scenes: scenes.map((sc) => ({
           scene_id: sc.scene_id,
@@ -139,7 +222,6 @@ export function StudioV4Editor({ avatars }: { avatars: AvatarItem[] }) {
     lowerThirdId,
     speakerTitle,
     speakerRole,
-    timedWords,
   ]);
 
   // Register <48 KiB keepalive unload autosave (strips transient blob: URLs)
@@ -160,10 +242,11 @@ export function StudioV4Editor({ avatars }: { avatars: AvatarItem[] }) {
     return () => window.removeEventListener('pagehide', onPageHide);
   }, [draftObject]);
 
-  // Subscribe to SSE job stream + automatic 3s HTTP polling fallback
+  // Subscribe to SSE job stream + 3s HTTP polling (polling also refreshes
+  // output fields, which SSE frames do not carry).
   useEffect(() => {
     if (!activeJob?.job_id) return undefined;
-    if (['completed', 'failed', 'partial_failed'].includes(activeJob.status)) return undefined;
+    if (TERMINAL_JOB.has(activeJob.status)) return undefined;
 
     const token = getStoredToken();
     let es: EventSource | null = null;
@@ -199,7 +282,7 @@ export function StudioV4Editor({ avatars }: { avatars: AvatarItem[] }) {
     }
 
     const pollTimer = setInterval(async () => {
-      const res = await studioApi<{ job: { status: string; progress_pct: number } }>(`/api/v1/jobs/${activeJob.job_id}`);
+      const res = await studioApi<{ job: ActiveJob }>(`/api/v1/jobs/${activeJob.job_id}`);
       if (res.ok && res.data?.job) {
         setActiveJob((prev) =>
           prev
@@ -207,6 +290,8 @@ export function StudioV4Editor({ avatars }: { avatars: AvatarItem[] }) {
                 ...prev,
                 status: res.data!.job.status,
                 progress_pct: Number(res.data!.job.progress_pct),
+                output_r2_key: res.data!.job.output_r2_key ?? prev.output_r2_key,
+                preview_url: res.data!.job.preview_url ?? prev.preview_url,
               }
             : null
         );
@@ -221,11 +306,11 @@ export function StudioV4Editor({ avatars }: { avatars: AvatarItem[] }) {
 
   const handleSaveKeepalive = async () => {
     const prepared = prepareKeepaliveDraftPayload(draftObject);
+    // Manual save is a normal API call, not a beacon: the keepalive header
+    // must not be sent here or a >48 KiB manual save 413s incorrectly.
     const res = await studioApi<{ version_num: number; saved_bytes: number }>('/api/v1/text_draft.save', {
       method: 'POST',
       body: { draft: JSON.parse(prepared.json) },
-      headers: { 'X-Keepalive-Beacon': '1' },
-      keepalive: true,
     });
     if (res.ok && res.data) {
       setSaveInfo(`Saved v${res.data.version_num} (${prepared.byteLength} B < 48 KiB keepalive budget)`);
@@ -235,8 +320,12 @@ export function StudioV4Editor({ avatars }: { avatars: AvatarItem[] }) {
   };
 
   const handleGenerateVideo = async () => {
+    setConfirmOpen(false);
     setRenderError('');
-    const idemKey = `studio_${projectId}_v${scenes.length}_${selectedAvatarId}_${Date.now()}`;
+    setRendering(true);
+    // Idempotency key = project + content hash. Same unchanged draft reuses
+    // the key (double-click safe); editing the draft changes it.
+    const idemKey = buildRenderIdempotencyKey(projectId, draftObject);
     const res = await studioApi<{
       job_id: string;
       status: string;
@@ -246,11 +335,13 @@ export function StudioV4Editor({ avatars }: { avatars: AvatarItem[] }) {
       headers: { 'Idempotency-Key': idemKey },
       body: { draft: draftObject },
     });
+    setRendering(false);
 
     if (!res.ok) {
       setRenderError(`${res.error?.code}: ${res.error?.message}`);
       return;
     }
+    writePersisted(ACTIVE_JOB_KEY, res.data!.job_id);
     setActiveJob({
       job_id: res.data!.job_id,
       status: res.data!.status,
@@ -264,8 +355,13 @@ export function StudioV4Editor({ avatars }: { avatars: AvatarItem[] }) {
     const res = await studioApi(`/api/v1/jobs/${activeJob.job_id}/resume`, { method: 'POST' });
     if (res.ok) {
       setActiveJob({ ...activeJob, status: 'queued' });
+    } else {
+      setRenderError(res.error?.message || 'Resume failed');
     }
   };
+
+  const estimatedUnits = estimateRenderUnits(scenes.length, resolution);
+  const quotaAfter = quotaAvailable === null || quotaAvailable === undefined ? null : quotaAvailable - estimatedUnits;
 
   return (
     <section aria-label="Studio v4 Timeline Editor" className="grid grid-cols-1 lg:grid-cols-12 gap-5">
@@ -275,7 +371,7 @@ export function StudioV4Editor({ avatars }: { avatars: AvatarItem[] }) {
           <input
             aria-label="Project Title"
             value={title}
-            onChange={(e) => setTitle(e.target.value)}
+            onChange={(e) => patchDraft({ title: e.target.value })}
             className="w-full rounded-lg border border-[var(--nx-border-strong)] bg-[var(--nx-bg-deep)] px-3 py-1.5 text-sm font-semibold text-[var(--nx-text)]"
           />
           <button
@@ -293,6 +389,9 @@ export function StudioV4Editor({ avatars }: { avatars: AvatarItem[] }) {
             {saveInfo}
           </p>
         )}
+        <p className="text-[11px] text-[var(--nx-muted)]">
+          Draft autosaves in this browser as you edit — switching tabs or reloading keeps your scenes.
+        </p>
 
         <div className="grid grid-cols-2 gap-2 text-xs">
           <label className="space-y-1">
@@ -300,7 +399,7 @@ export function StudioV4Editor({ avatars }: { avatars: AvatarItem[] }) {
             <select
               data-testid="select-studio-avatar"
               value={selectedAvatarId}
-              onChange={(e) => setSelectedAvatarId(e.target.value)}
+              onChange={(e) => patchDraft({ selectedAvatarId: e.target.value })}
               className="w-full rounded-lg border border-[var(--nx-border-strong)] bg-[var(--nx-bg-deep)] px-2.5 py-1.5 text-[var(--nx-text)]"
             >
               <option value="av_stock_sophia_4k">Sophia 4K Studio Anchor (Approved Stock)</option>
@@ -314,7 +413,7 @@ export function StudioV4Editor({ avatars }: { avatars: AvatarItem[] }) {
             </select>
             {avatars.filter((a) => a.id !== 'av_stock_sophia_4k').length === 0 && (
               <p className="text-[11px] text-[var(--nx-muted)]">
-                No custom avatars yet — create a Digital Twin (P1 · Digital Twins &amp; Consent tab) to use your
+                No custom avatars yet — create a Digital Twin (Digital Twins &amp; Consent tab) to use your
                 own face.
               </p>
             )}
@@ -323,7 +422,7 @@ export function StudioV4Editor({ avatars }: { avatars: AvatarItem[] }) {
             <span className="text-[var(--nx-muted)]">Avatar Engine (10 Modes)</span>
             <select
               value={avatarEngine}
-              onChange={(e) => setAvatarEngine(e.target.value as (typeof AVATAR_ENGINES)[number])}
+              onChange={(e) => patchDraft({ avatarEngine: e.target.value as (typeof AVATAR_ENGINES)[number] })}
               className="w-full rounded-lg border border-[var(--nx-border-strong)] bg-[var(--nx-bg-deep)] px-2.5 py-1.5 text-[var(--nx-text)]"
             >
               {AVATAR_ENGINES.map((eng) => (
@@ -337,38 +436,72 @@ export function StudioV4Editor({ avatars }: { avatars: AvatarItem[] }) {
 
         <div className="space-y-3">
           {scenes.map((sc, idx) => (
-            <div key={sc.scene_id} className="rounded-lg border border-[var(--nx-border)] bg-slate-950/90 p-3 space-y-2">
+            <div key={sc.scene_id} className="rounded-lg border border-[var(--nx-border)] bg-[var(--nx-bg-deep)] p-3 space-y-2">
               <div className="flex items-center justify-between text-xs text-[var(--nx-muted)]">
                 <span className="font-semibold text-[var(--nx-accent-text)]">
                   Scene #{idx + 1} ({sc.scene_id}) — Word Snap w_{idx + 1}
                 </span>
+                <button
+                  type="button"
+                  aria-label={`Remove scene ${idx + 1}`}
+                  disabled={scenes.length <= 1}
+                  onClick={() =>
+                    setDraft((prev) => ({ ...prev, scenes: prev.scenes.filter((_, i) => i !== idx) }))
+                  }
+                  className="rounded px-2 py-0.5 text-[var(--nx-danger-text)] cursor-pointer disabled:opacity-40"
+                >
+                  Remove
+                </button>
               </div>
               <textarea
                 aria-label={`Scene ${idx + 1} Script`}
                 rows={2}
                 value={sc.text}
                 onChange={(e) =>
-                  setScenes((prev) =>
-                    prev.map((item, i) => (i === idx ? { ...item, text: e.target.value } : item))
-                  )
+                  setDraft((prev) => ({
+                    ...prev,
+                    scenes: prev.scenes.map((item, i) => (i === idx ? { ...item, text: e.target.value } : item)),
+                  }))
                 }
                 className="w-full rounded border border-[var(--nx-border)] bg-[var(--nx-panel)] p-2 text-xs text-[var(--nx-text)]"
               />
+              <label className="block text-[11px] text-[var(--nx-muted)]">
+                Scene voice
+                <select
+                  aria-label={`Scene ${idx + 1} voice`}
+                  value={sc.voice_id}
+                  onChange={(e) =>
+                    setDraft((prev) => ({
+                      ...prev,
+                      scenes: prev.scenes.map((item, i) => (i === idx ? { ...item, voice_id: e.target.value } : item)),
+                    }))
+                  }
+                  className="mt-0.5 w-full rounded border border-[var(--nx-border)] bg-[var(--nx-bg-deep)] px-2 py-1 text-[var(--nx-text)]"
+                >
+                  <option value="voice_aria_v4">Aria — Keynote Expressive</option>
+                  <option value="voice_marcus_v2">Marcus — Documentary Baritone</option>
+                  <option value="voice_elena_flash">Elena — Spanish/Multilingual Flash</option>
+                  <option value="voice_kenji_oss">Kenji — Fish-Speech 1.5 OSS</option>
+                </select>
+              </label>
             </div>
           ))}
           <button
             type="button"
             onClick={() =>
-              setScenes((prev) => [
+              setDraft((prev) => ({
                 ...prev,
-                {
-                  scene_id: `scene_${prev.length + 1}`,
-                  text: 'New word-aligned multi-track scene ready for 4K synthesis.',
-                  voice_id: 'voice_aria_v4',
-                },
-              ])
+                scenes: [
+                  ...prev.scenes,
+                  {
+                    scene_id: `scene_${prev.scenes.length + 1}`,
+                    text: 'New word-aligned multi-track scene ready for 4K synthesis.',
+                    voice_id: 'voice_aria_v4',
+                  },
+                ],
+              }))
             }
-            className="w-full rounded-lg border border-dashed border-[var(--nx-border-strong)] py-1.5 text-xs text-[var(--nx-text-2)] hover:border-sky-500 cursor-pointer"
+            className="w-full rounded-lg border border-dashed border-[var(--nx-border-strong)] py-1.5 text-xs text-[var(--nx-text-2)] hover:border-[var(--nx-accent-border)] cursor-pointer"
           >
             + Add Word-Snapped Scene
           </button>
@@ -382,7 +515,7 @@ export function StudioV4Editor({ avatars }: { avatars: AvatarItem[] }) {
             <select
               aria-label="Export Resolution"
               value={resolution}
-              onChange={(e) => setResolution(e.target.value as '720p' | '1080p' | '2k' | '4k')}
+              onChange={(e) => patchDraft({ resolution: e.target.value as '720p' | '1080p' | '2k' | '4k' })}
               className="rounded-lg border border-[var(--nx-border-strong)] bg-[var(--nx-bg-deep)] px-2.5 py-1.5 text-[var(--nx-text)] font-semibold"
             >
               <option value="720p">720p HD</option>
@@ -393,7 +526,7 @@ export function StudioV4Editor({ avatars }: { avatars: AvatarItem[] }) {
             <select
               aria-label="Aspect Ratio"
               value={aspectRatio}
-              onChange={(e) => setAspectRatio(e.target.value as '16:9' | '9:16' | '1:1')}
+              onChange={(e) => patchDraft({ aspectRatio: e.target.value as '16:9' | '9:16' | '1:1' })}
               className="rounded-lg border border-[var(--nx-border-strong)] bg-[var(--nx-bg-deep)] px-2.5 py-1.5 text-[var(--nx-text)]"
             >
               <option value="16:9">16:9 Landscape</option>
@@ -413,10 +546,11 @@ export function StudioV4Editor({ avatars }: { avatars: AvatarItem[] }) {
             <button
               type="button"
               data-testid="btn-generate-4k-video"
-              onClick={handleGenerateVideo}
-              className="rounded-lg bg-sky-600 hover:bg-sky-500 px-4 py-1.5 font-bold text-white cursor-pointer"
+              onClick={() => setConfirmOpen(true)}
+              disabled={rendering || (activeJob !== null && !TERMINAL_JOB.has(activeJob.status))}
+              className="rounded-lg bg-[var(--nx-accent)] hover:bg-[var(--nx-accent-hover)] px-4 py-1.5 font-bold text-white cursor-pointer"
             >
-              Render {resolution.toUpperCase()} Video
+              {rendering ? 'Rendering…' : `Render ${resolution.toUpperCase()} Video`}
             </button>
           </div>
         </div>
@@ -425,7 +559,7 @@ export function StudioV4Editor({ avatars }: { avatars: AvatarItem[] }) {
         <div className="relative aspect-video w-full overflow-hidden rounded-xl border border-[var(--nx-border-strong)] nx-stage">
           <div className="absolute inset-0 flex items-center justify-center opacity-30 pointer-events-none">
             <div className="text-center">
-              <div className="mx-auto h-24 w-24 rounded-full border-2 border-sky-400/60 bg-sky-500/10 flex items-center justify-center text-2xl font-bold text-[var(--nx-accent-text)]">
+              <div className="mx-auto h-24 w-24 rounded-full border-2 border-[var(--nx-accent-border)] bg-[var(--nx-accent-soft)] flex items-center justify-center text-2xl font-bold text-[var(--nx-accent-text)]">
                 4K
               </div>
               <p className="mt-2 text-xs text-[var(--nx-text-2)]">
@@ -470,7 +604,7 @@ export function StudioV4Editor({ avatars }: { avatars: AvatarItem[] }) {
             <select
               aria-label="Caption Style Template"
               value={captionTemplateId}
-              onChange={(e) => setCaptionTemplateId(e.target.value)}
+              onChange={(e) => patchDraft({ captionTemplateId: e.target.value })}
               className="rounded-lg border border-[var(--nx-border-strong)] bg-[var(--nx-bg-deep)] px-2.5 py-1.5 text-[var(--nx-text)]"
             >
               {CAPTION_TEMPLATES.map((t) => (
@@ -482,7 +616,7 @@ export function StudioV4Editor({ avatars }: { avatars: AvatarItem[] }) {
             <select
               aria-label="Lower Third Template"
               value={lowerThirdId}
-              onChange={(e) => setLowerThirdId(e.target.value)}
+              onChange={(e) => patchDraft({ lowerThirdId: e.target.value })}
               className="rounded-lg border border-[var(--nx-border-strong)] bg-[var(--nx-bg-deep)] px-2.5 py-1.5 text-[var(--nx-text)]"
             >
               {LOWER_THIRD_TEMPLATES.map((t) => (
@@ -495,14 +629,15 @@ export function StudioV4Editor({ avatars }: { avatars: AvatarItem[] }) {
           <div className="grid grid-cols-2 gap-2">
             <input
               aria-label="Lower Third Speaker Name"
+              placeholder="Your name"
               value={speakerTitle}
-              onChange={(e) => setSpeakerTitle(e.target.value)}
+              onChange={(e) => patchDraft({ speakerTitle: e.target.value })}
               className="rounded border border-[var(--nx-border-strong)] bg-[var(--nx-bg-deep)] px-2 py-1 text-[var(--nx-text)]"
             />
             <input
               aria-label="Lower Third Subtitle"
               value={speakerRole}
-              onChange={(e) => setSpeakerRole(e.target.value)}
+              onChange={(e) => patchDraft({ speakerRole: e.target.value })}
               className="rounded border border-[var(--nx-border-strong)] bg-[var(--nx-bg-deep)] px-2 py-1 text-[var(--nx-text)]"
             />
           </div>
@@ -512,10 +647,16 @@ export function StudioV4Editor({ avatars }: { avatars: AvatarItem[] }) {
           <div
             role="alert"
             data-testid="studio-render-error"
-            className="rounded-lg border border-[var(--nx-danger-border)] bg-[var(--nx-danger-soft)] p-3 text-xs text-rose-200"
+            className="rounded-lg border border-[var(--nx-danger-border)] bg-[var(--nx-danger-soft)] p-3 text-xs text-[var(--nx-danger-text)]"
           >
             {renderError}
           </div>
+        )}
+
+        {jobRestoring && (
+          <p role="status" className="text-xs text-[var(--nx-muted)]">
+            Restoring your last render job…
+          </p>
         )}
 
         {activeJob && (
@@ -532,18 +673,109 @@ export function StudioV4Editor({ avatars }: { avatars: AvatarItem[] }) {
               )}
             </div>
             <ProgressBar value={activeJob.progress_pct} label={`Render job ${activeJob.job_id}`} />
+            {activeJob.status === 'completed' && (
+              <p className="text-[var(--nx-success-text)]">
+                {activeJob.preview_url ? (
+                  <a href={activeJob.preview_url} target="_blank" rel="noreferrer" className="font-bold underline">
+                    Download / watch your rendered video →
+                  </a>
+                ) : (
+                  <>
+                    Render complete — output stored as{' '}
+                    <span className="font-mono">{activeJob.output_r2_key || 'unknown key'}</span>. A download link
+                    appears here once the API returns one.
+                  </>
+                )}
+              </p>
+            )}
             {activeJob.status === 'partial_failed' && (
               <button
                 type="button"
                 onClick={handleResumeJob}
-                className="rounded bg-amber-600 px-3 py-1 font-semibold text-white cursor-pointer"
+                className="rounded bg-[var(--nx-warn)] px-3 py-1 font-semibold text-white cursor-pointer"
               >
                 Resume Remaining Unrendered Scenes
               </button>
             )}
           </div>
         )}
+
+        {scenes.length === 0 && (
+          <EmptyState
+            title="No scenes yet"
+            body="Add a scene to render. A project needs at least one scene."
+          />
+        )}
       </div>
+
+      {/* Quote-first render confirm sheet */}
+      {confirmOpen && (
+        <div role="dialog" aria-modal="true" aria-labelledby="render-confirm-title" data-testid="studio-render-confirm" className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
+          <div className="w-full max-w-md rounded-xl border border-[var(--nx-border-strong)] bg-[var(--nx-panel)] p-5 space-y-3 text-xs">
+            <h2 id="render-confirm-title" className="text-sm font-black text-[var(--nx-text)]">
+              Confirm render — {title}
+            </h2>
+            <dl className="space-y-1 text-[var(--nx-text-2)]">
+              <div className="flex justify-between">
+                <dt>Resolution</dt>
+                <dd className="font-semibold text-[var(--nx-text)]">{resolution.toUpperCase()} · {aspectRatio}</dd>
+              </div>
+              <div className="flex justify-between">
+                <dt>Scenes</dt>
+                <dd className="font-semibold text-[var(--nx-text)]">{scenes.length}</dd>
+              </div>
+              <div className="flex justify-between">
+                <dt>Estimated cost</dt>
+                <dd className="font-semibold text-[var(--nx-text)]">~{estimatedUnits.toLocaleString()} units</dd>
+              </div>
+              <div className="flex justify-between">
+                <dt>Quota remaining</dt>
+                <dd className="font-semibold text-[var(--nx-text)]">
+                  {quotaAvailable === null || quotaAvailable === undefined
+                    ? 'Unknown — sign in to see your quota'
+                    : `${quotaAvailable.toLocaleString()} units`}
+                </dd>
+              </div>
+              {quotaAfter !== null && (
+                <div className="flex justify-between">
+                  <dt>Quota after this render</dt>
+                  <dd className={`font-semibold ${quotaAfter < 0 ? 'text-[var(--nx-danger-text)]' : 'text-[var(--nx-text)]'}`}>
+                    ~{quotaAfter.toLocaleString()} units
+                  </dd>
+                </div>
+              )}
+            </dl>
+            <p className="text-[var(--nx-muted)]">
+              Estimate only — the server confirms the final hold when the render is enqueued. If the render fails,
+              unrendered scenes are refunded automatically. Re-rendering the same unchanged draft reuses one job
+              (idempotency key derived from the draft content).
+            </p>
+            {quotaAfter !== null && quotaAfter < 0 && (
+              <p role="alert" className="text-[var(--nx-danger-text)]">
+                Estimated cost exceeds your remaining quota. The server will refuse the render — top up or reduce scenes first.
+              </p>
+            )}
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setConfirmOpen(false)}
+                className="rounded-lg border border-[var(--nx-border-strong)] px-4 py-2 font-bold text-[var(--nx-text-2)] cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                data-testid="btn-confirm-render"
+                onClick={handleGenerateVideo}
+                disabled={rendering || (quotaAfter !== null && quotaAfter < 0)}
+                className="rounded-lg bg-sky-600 px-4 py-2 font-bold text-white cursor-pointer disabled:opacity-50"
+              >
+                {rendering ? 'Rendering…' : 'Confirm & Render'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </section>
   );
 }

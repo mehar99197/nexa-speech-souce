@@ -210,7 +210,7 @@ export function ExpressiveTtsAndVoiceLabPanel() {
               <option value="radio">DSP: Broadcast Radio</option>
               <option value="telephone">DSP: Telephone</option>
             </select>
-            <label className="flex items-center gap-1.5 text-[var(--nx-text-2)]">
+            <label className="flex items-center gap-1.5 text-[var(--nx-text-2)]" title="C2PA signs the audio with a tamper-evident provenance record.">
               <input type="checkbox" checked={signC2pa} onChange={(e) => setSignC2pa(e.target.checked)} />
               Sign C2PA Provenance
             </label>
@@ -219,7 +219,7 @@ export function ExpressiveTtsAndVoiceLabPanel() {
             type="button"
             data-testid="btn-synthesize-tts"
             onClick={handleSynthesize}
-            className="rounded-lg bg-sky-600 hover:bg-sky-500 px-4 py-2 font-bold text-white cursor-pointer"
+            className="rounded-lg bg-[var(--nx-accent)] hover:bg-[var(--nx-accent-hover)] px-4 py-2 font-bold text-white cursor-pointer"
           >
             Synthesize Speech
           </button>
@@ -289,7 +289,7 @@ export function ExpressiveTtsAndVoiceLabPanel() {
         </div>
 
         <div className="rounded-xl border border-[var(--nx-border-strong)] bg-[var(--nx-panel)] p-4 space-y-3">
-          <h4 className="text-sm font-bold text-[var(--nx-text)]">Voice Lab — Instant Clone &amp; Stateful Remix</h4>
+          <h4 className="text-sm font-bold text-[var(--nx-text)]">Instant Clone &amp; Remix</h4>
           {clonedVoices.length === 0 ? (
             <EmptyState
               title="No cloned voices yet"
@@ -316,7 +316,7 @@ export function ExpressiveTtsAndVoiceLabPanel() {
               type="button"
               data-testid="btn-clone-voice"
               onClick={handleInstantClone}
-              className="shrink-0 rounded bg-emerald-600 px-3 py-1.5 font-bold text-white cursor-pointer"
+              className="shrink-0 rounded bg-[var(--nx-success)] px-3 py-1.5 font-bold text-white cursor-pointer"
             >
               Clone
             </button>
@@ -332,7 +332,7 @@ export function ExpressiveTtsAndVoiceLabPanel() {
               type="button"
               data-testid="btn-remix-voice"
               onClick={handleRemixVoice}
-              className="shrink-0 rounded bg-violet-600 px-3 py-1.5 font-bold text-white cursor-pointer"
+              className="shrink-0 rounded bg-[var(--nx-violet)] px-3 py-1.5 font-bold text-white cursor-pointer"
             >
               Remix
             </button>
@@ -345,13 +345,14 @@ export function ExpressiveTtsAndVoiceLabPanel() {
 
 export function AgentsFlowsScribeAndAudioPanel() {
   // Directed-Graph Conversational Agent (Web, Widget, LiveKit, SIP, WhatsApp — NO Twilio)
-  const [agentName, setAgentName] = useState('Nexa Sovereign Support Concierge');
+  const [agentName, setAgentName] = useState('Support Concierge');
   const [selectedChannels, setSelectedChannels] = useState<string[]>(['web', 'widget', 'livekit', 'sip_uri', 'whatsapp_cloud']);
   const [sipUri, setSipUri] = useState('sips:concierge@sip.nexaspeech.local');
   const [agentEvalStatus, setAgentEvalStatus] = useState('');
 
-  // Scribe STT PII Redaction
-  const [scribeInput, setScribeInput] = useState('Call 415-555-0199 or email security@nexaspeech.com with SSN 123-45-6789.');
+  // Scribe STT PII Redaction (text-only demo input — no real SSN or personal
+  // data belongs in a shipped sample; audio upload/STT is not available yet)
+  const [scribeInput, setScribeInput] = useState('Call 415-555-0199 or email security@nexaspeech.com about order 12345.');
   const [scribeOutput, setScribeOutput] = useState('');
 
   // Audiobook ACX & Music C2PA
@@ -393,7 +394,7 @@ export function AgentsFlowsScribeAndAudioPanel() {
     );
     if (evalRes.ok && evalRes.data) {
       setAgentEvalStatus(
-        `Agent ${created.data.agent_id} deployed (${selectedChannels.join(', ')}) · Evaluation Suite: ${evalRes.data.passed}/${evalRes.data.total} PASSED`
+        `Agent ${created.data.agent_id} deployed (${selectedChannels.join(', ')}) · Server-reported evaluation: ${evalRes.data.passed}/${evalRes.data.total} passed (evaluation scoring is a server stub — not a measured result yet)`
       );
     }
   };
@@ -411,10 +412,10 @@ export function AgentsFlowsScribeAndAudioPanel() {
   const runAudiobookAndMusic = async () => {
     const ab = await studioApi<{ project_id: string; auto_assigned_cast: string[] }>('/api/v1/audiobooks/projects', {
       method: 'POST',
-      body: { title: 'The Sovereign AI Era' },
+      body: { title: 'Untitled Audiobook' },
     });
     if (ab.ok && ab.data) {
-      setAudiobookStatus(`Audiobook ${ab.data.project_id} cast (${ab.data.auto_assigned_cast.join(', ')}) · ACX -20 dB RMS / -3 dBTP ready`);
+      setAudiobookStatus(`Audiobook ${ab.data.project_id} created — cast (${ab.data.auto_assigned_cast.join(', ')}) assigned. No audio was synthesized in this build: chapter synthesis is not available yet, so nothing is ACX-mastered.`);
     }
     const mus = await studioApi<{ c2paManifest?: { asset_sha256: string } }>('/api/v1/music/generate', {
       method: 'POST',
@@ -467,7 +468,7 @@ export function AgentsFlowsScribeAndAudioPanel() {
           type="button"
           data-testid="btn-deploy-eval-agent"
           onClick={createAndEvaluateAgent}
-          className="rounded-lg bg-sky-600 hover:bg-sky-500 px-4 py-2 font-bold text-white cursor-pointer"
+          className="rounded-lg bg-[var(--nx-accent)] hover:bg-[var(--nx-accent-hover)] px-4 py-2 font-bold text-white cursor-pointer"
         >
           Build Node Graph &amp; Run Evaluation Suite
         </button>
@@ -478,10 +479,10 @@ export function AgentsFlowsScribeAndAudioPanel() {
         )}
       </div>
 
-      {/* Scribe STT + Long-Form Audiobook ACX + Music C2PA */}
+      {/* Scribe + Long-Form Audiobook ACX + Music C2PA */}
       <div className="space-y-4">
         <div className="rounded-xl border border-[var(--nx-border-strong)] bg-[var(--nx-panel)] p-4 space-y-2">
-          <h3 className="text-sm font-bold text-[var(--nx-text)]">Scribe STT — Speaker Diarization &amp; PII/PHI Redaction</h3>
+          <h3 className="text-sm font-bold text-[var(--nx-text)]">Scribe — Diarization &amp; PII/PHI Redaction</h3>
           <label className="nx-field-label" htmlFor="scribe-input">
             Sample audio text to transcribe (PII is redacted from the result)
           </label>
@@ -495,7 +496,7 @@ export function AgentsFlowsScribeAndAudioPanel() {
           <button
             type="button"
             onClick={runScribe}
-            className="rounded bg-emerald-600 px-3 py-1.5 font-bold text-white cursor-pointer"
+            className="rounded bg-[var(--nx-success)] px-3 py-1.5 font-bold text-white cursor-pointer"
           >
             Transcribe &amp; Redact PII
           </button>
@@ -507,7 +508,7 @@ export function AgentsFlowsScribeAndAudioPanel() {
           <button
             type="button"
             onClick={runAudiobookAndMusic}
-            className="rounded bg-violet-600 px-3 py-1.5 font-bold text-white cursor-pointer"
+            className="rounded bg-[var(--nx-violet)] px-3 py-1.5 font-bold text-white cursor-pointer"
           >
             Auto-Assign Voices, Master ACX &amp; Sign Music C2PA
           </button>

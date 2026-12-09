@@ -192,8 +192,93 @@ export function validatePolymorphicVoiceSettings(
 }
 
 /**
+ * Splits a single over-long sentence (no usable sentence boundary inside
+ * `maxChunkChars`) into chunks WITHOUT cutting a word in two and WITHOUT
+ * splitting an inline acting tag (`[whispers]`, `[laughs]`, …).
+ *
+ * The old code hard-sliced every `maxChunkChars` chars: measured 36/36
+ * chunk boundaries cutting a word in two, and a `[whispers]` tag placed
+ * across the cut split into `"[whis"` / `"pers]"` (overnight performance
+ * exploration C4). Atoms here are either one bracketed tag (kept whole)
+ * or one word with its trailing whitespace; chunks are packed greedily
+ * from atoms, so every boundary falls on whitespace. Only a single atom
+ * longer than the limit itself can be cut — a giant word (unavoidable,
+ * there is no boundary inside it) — while an over-long tag is kept whole
+ * in its own chunk (integrity over the size limit).
+ */
+function splitLongSentenceAtWordBoundaries(sentence: string, maxChunkChars: number): string[] {
+  const atoms = sentence.match(/\[[^\]\n]*\]|[^\s\[]+\s*/g) || [sentence];
+  const chunks: string[] = [];
+  let current = '';
+  for (const atom of atoms) {
+    if (atom.length > maxChunkChars) {
+      if (current.trim()) {
+        chunks.push(current.trim());
+        current = '';
+      }
+      if (atom.trimStart().startsWith('[')) {
+        // Over-long tag: keep it whole rather than splitting it.
+        chunks.push(atom.trim());
+      } else {
+        // Single giant word: no boundary exists inside it; hard-slice is
+        // the only option (and the only place slicing is still allowed).
+        for (let i = 0; i < atom.length; i += maxChunkChars) {
+          chunks.push(atom.slice(i, i + maxChunkChars).trim());
+        }
+      }
+      continue;
+    }
+    if (current.length + atom.length > maxChunkChars && current.trim()) {
+      chunks.push(current.trim());
+      current = atom;
+    } else {
+      current += atom;
+    }
+  }
+  if (current.trim()) chunks.push(current.trim());
+  return chunks.filter(Boolean);
+}
+
+/**
+ * Trims a context window (`previous_text` / `next_text`) to a word/tag
+ * boundary. The old code sliced a flat 500 chars, so the context handed to
+ * the provider could open mid-word (`"abcdef abcdef a"`) or mid-tag.
+ * No-ops when the window was not truncated.
+ */
+function contextWindowStart(full: string, maxLen = 500): string {
+  if (full.length <= maxLen) return full;
+  let w = full.slice(-maxLen);
+  const firstSpace = w.search(/\s/);
+  if (firstSpace > 0) w = w.slice(firstSpace + 1);
+  // Window opened inside a tag ("pers] ..."): drop the tag remainder.
+  const firstClose = w.indexOf(']');
+  const firstOpen = w.indexOf('[');
+  if (firstClose !== -1 && (firstOpen === -1 || firstClose < firstOpen)) {
+    w = w.slice(firstClose + 1).trimStart();
+  }
+  return w;
+}
+
+function contextWindowEnd(full: string, maxLen = 500): string {
+  if (full.length <= maxLen) return full;
+  let w = full.slice(0, maxLen);
+  const lastSpace = Math.max(w.lastIndexOf(' '), w.lastIndexOf('\n'), w.lastIndexOf('\t'));
+  if (lastSpace > 0) w = w.slice(0, lastSpace);
+  // Window ends inside a tag ("... [whis"): drop the partial tag.
+  const lastOpen = w.lastIndexOf('[');
+  const lastClose = w.lastIndexOf(']');
+  if (lastOpen > lastClose) w = w.slice(0, lastOpen).trimEnd();
+  return w;
+}
+
+/**
  * Splits long scripts (up to 100,000 chars) on sentence/paragraph boundaries
  * with context windows (`previous_text`, `next_text`) for prosody request stitching.
+ *
+ * Guarantees: no chunk boundary falls inside a word, and no inline acting
+ * tag (`[...]`) is ever split across chunks — each tag lives intact in
+ * exactly one chunk. Context windows are likewise trimmed to word/tag
+ * boundaries.
  */
 export function splitTextForProsodyStitching(text: string, maxChunkChars = 2500) {
   const normalized = String(text || '').trim();
@@ -207,17 +292,17 @@ export function splitTextForProsodyStitching(text: string, maxChunkChars = 2500)
   let current = '';
 
   for (const sentence of sentences) {
-    if ((current + sentence).length > maxChunkChars && current.length > 0) {
-      rawChunks.push(current.trim());
-      current = sentence;
-    } else if (sentence.length > maxChunkChars) {
-      if (current) {
+    if (sentence.length > maxChunkChars) {
+      // Over-long sentence is split immediately (the old branch order let
+      // one hide in `current` and get pushed whole, over the limit).
+      if (current.trim()) {
         rawChunks.push(current.trim());
         current = '';
       }
-      for (let i = 0; i < sentence.length; i += maxChunkChars) {
-        rawChunks.push(sentence.slice(i, i + maxChunkChars).trim());
-      }
+      rawChunks.push(...splitLongSentenceAtWordBoundaries(sentence, maxChunkChars));
+    } else if ((current + sentence).length > maxChunkChars && current.length > 0) {
+      rawChunks.push(current.trim());
+      current = sentence;
     } else {
       current += sentence;
     }
@@ -227,8 +312,8 @@ export function splitTextForProsodyStitching(text: string, maxChunkChars = 2500)
   return rawChunks.map((chunk, idx) => ({
     index: idx,
     text: chunk,
-    previous_text: idx > 0 ? rawChunks[idx - 1].slice(-500) : undefined,
-    next_text: idx < rawChunks.length - 1 ? rawChunks[idx + 1].slice(0, 500) : undefined,
+    previous_text: idx > 0 ? contextWindowStart(rawChunks[idx - 1]) : undefined,
+    next_text: idx < rawChunks.length - 1 ? contextWindowEnd(rawChunks[idx + 1]) : undefined,
   }));
 }
 

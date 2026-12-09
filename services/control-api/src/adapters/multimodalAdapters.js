@@ -24,6 +24,20 @@ async function dispatchHeygenV3Video(provider, payload) {
   return resp.json();
 }
 
+/** Polls HeyGen for one upstream video's status (reconciliation). */
+async function getHeygenVideoStatus(provider, videoId) {
+  const resp = await bridgeFetch(`${provider.baseUrl}/v2/video/${encodeURIComponent(videoId)}`, {
+    method: 'GET',
+    headers: { 'x-api-key': provider.apiKey },
+  });
+  if (!resp.ok) {
+    const err = new Error(`HeyGen status HTTP ${resp.status}`);
+    err.status = resp.status;
+    throw err;
+  }
+  return resp.json();
+}
+
 async function dispatchServerlessGpu(provider, payload) {
   const headers = {
     'content-type': 'application/json',
@@ -69,6 +83,7 @@ async function dispatchOpenAiOrCliBridgeLlm(provider, messages, modelOverride = 
 
 module.exports = {
   dispatchHeygenV3Video,
+  getHeygenVideoStatus,
   dispatchServerlessGpu,
   dispatchOpenAiOrCliBridgeLlm,
 };

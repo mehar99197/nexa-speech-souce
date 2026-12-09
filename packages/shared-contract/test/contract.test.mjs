@@ -7,6 +7,7 @@ import {
   MAX_BEACON_AUTOSAVE_BYTES,
   validatePolymorphicVoiceSettings,
   splitTextForProsodyStitching,
+  INLINE_ACTING_TAGS,
   computeVoiceClipCacheKey,
   AgentWorkflowRequestSchema,
   canonicalSceneCheckpointInput,
@@ -361,4 +362,62 @@ test('LicenseClaimsSchema is the canonical name for license tokens (15m Ed25519 
   assert.equal(claims.exp - claims.iat, 900);
   assert.throws(() => LicenseClaimsSchema.parse({ ...claims, iss: 'other-issuer' }));
   assert.throws(() => LicenseClaimsSchema.parse({ ...claims, plan: 'unlimited' }));
+});
+
+test('splitTextForProsodyStitching never cuts a word: 7-letter words, 36-boundary case', () => {
+  // Overnight performance exploration C4: the old hard slice cut a word at
+  // 36/36 chunk boundaries on 7-letter-word text. Same shape, fixed code.
+  const text = 'abcdefg '.repeat(11250).trim(); // ~90,000 chars, no terminators
+  const chunks = splitTextForProsodyStitching(text, 2500);
+  assert.ok(chunks.length >= 30, `expected ~36 chunks, got ${chunks.length}`);
+  for (const chunk of chunks) {
+    assert.ok(chunk.text.length <= 2500, `chunk over the limit: ${chunk.text.length}`);
+    // Every token in every chunk must be a whole word.
+    for (const token of chunk.text.split(/\s+/)) {
+      assert.equal(token, 'abcdefg', `partial word in chunk: "${token}"`);
+    }
+  }
+  // Boundaries fall on whitespace: rejoining with single spaces is lossless.
+  assert.equal(chunks.map((c) => c.text).join(' '), text);
+  // Context windows also open/end on whole words.
+  for (const chunk of chunks.slice(1)) {
+    assert.ok(chunk.previous_text, 'previous_text present past chunk 0');
+    assert.equal(chunk.previous_text.split(/\s+/)[0], 'abcdefg', 'previous_text opens mid-word');
+  }
+  for (const chunk of chunks.slice(0, -1)) {
+    assert.ok(chunk.next_text, 'next_text present before the last chunk');
+    const lastToken = chunk.next_text.trim().split(/\s+/).pop();
+    assert.equal(lastToken, 'abcdefg', 'next_text ends mid-word');
+  }
+});
+
+test('splitTextForProsodyStitching never splits an acting tag, for every inline tag', () => {
+  for (const tag of INLINE_ACTING_TAGS) {
+    // Place the tag so it straddles the 2500-char cut: 'word ' is 5 chars,
+    // so 499 repeats end at 2495 and the tag spans 2495..2495+len.
+    const text = `${'word '.repeat(499)}${tag} secret words here. ${'word '.repeat(3000)}`.trim();
+    const chunks = splitTextForProsodyStitching(text, 2500);
+    const intact = chunks.filter((c) => c.text.includes(tag)).length;
+    assert.equal(intact, 1, `tag ${tag} must appear intact in exactly one chunk, found in ${intact}`);
+    for (const c of chunks) {
+      // No chunk may contain a fragment of the tag.
+      const stripped = c.text.split(tag).join('');
+      assert.ok(!stripped.includes(tag.slice(0, 4)) || c.text.includes(tag), `partial tag ${tag} in chunk`);
+      assert.ok(!/\[[a-z]*$/.test(c.text) || c.text.includes(tag), `chunk ends inside a tag: ...${c.text.slice(-20)}`);
+    }
+    // The tag survives in the joined text exactly once.
+    assert.equal(chunks.map((c) => c.text).join(' ').split(tag).length - 1, 1);
+  }
+});
+
+test('splitTextForProsodyStitching splits a long sentence at word boundaries, not mid-word', () => {
+  const sentence = `${'lorem ipsum dolor sit amet '.repeat(400)}fin.`;
+  const chunks = splitTextForProsodyStitching(sentence, 500);
+  assert.ok(chunks.length > 1);
+  for (const chunk of chunks) {
+    assert.ok(chunk.text.length <= 500, `chunk over the limit: ${chunk.text.length}`);
+    for (const token of chunk.text.split(/\s+/)) {
+      assert.ok(['lorem', 'ipsum', 'dolor', 'sit', 'amet', 'fin.'].includes(token), `partial word: "${token}"`);
+    }
+  }
 });

@@ -14,7 +14,14 @@ LOCKFILE="$APP_DIR/.run-api.lock"
 NODE="${NEXA_NODE_BIN:-/opt/alt/alt-nodejs22/root/usr/bin/node}"
 MAX_LOG_BYTES=$((50 * 1024 * 1024))
 
-unset RATE_LIMIT_DISABLED BIND_HOST NODE_ENV
+unset RATE_LIMIT_DISABLED BIND_HOST
+# SECURITY (round 2, N-01): NODE_ENV must be production here. The old script
+# unset it, so hardened mode depended entirely on FRONTEND_URL being a public
+# host — a deploy with FRONTEND_URL unset booted NON-hardened on public dev
+# secrets. Hardened mode is now explicit (NODE_ENV=production / HARDENED=1),
+# and this script sets it. The .env file may still override secrets, but it
+# cannot silently downgrade the deployment to dev defaults.
+export NODE_ENV=production
 export UV_THREADPOOL_SIZE=2
 
 mkdir -p "$LOG_DIR" || exit 1

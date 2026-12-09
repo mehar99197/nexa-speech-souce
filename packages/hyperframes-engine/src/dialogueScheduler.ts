@@ -83,8 +83,16 @@ export function estimateTurnDurationMs(
   charsPerSecond: number = ESTIMATED_CHARS_PER_SECOND,
 ): number {
   if (words && words.length > 0) {
-    const start = Math.min(...words.map((w) => w.start_ms));
-    const end = Math.max(...words.map((w) => w.end_ms));
+    // Single-pass loop: the old Math.min(...words.map(...)) / Math.max(...)
+    // spread ~130k arguments and threw `RangeError: Maximum call stack
+    // size exceeded` (overnight performance exploration C3, threshold
+    // ~125k–130k words). No intermediate arrays, no spread.
+    let start = Number.POSITIVE_INFINITY;
+    let end = Number.NEGATIVE_INFINITY;
+    for (const w of words) {
+      if (w.start_ms < start) start = w.start_ms;
+      if (w.end_ms > end) end = w.end_ms;
+    }
     return Math.max(0, end - start);
   }
   return Math.ceil((String(text).length / Math.max(1, charsPerSecond)) * 1000);

@@ -63,10 +63,71 @@ const devicePollLimiter = makeLimiter({
   message: 'Too many device polling requests; try again in 15 minutes',
 });
 
+// SECURITY (round 2, N-20): the surfaces below used to have no limiter at
+// all — only the global 300 req/min/IP applied. Each one is now capped:
+//  - handoff: unauthenticated user-code status oracle (60/15min)
+//  - license mint/heartbeat: licence-minting loop (30/15min)
+//  - api-key creation: key farming (10/hr)
+//  - presign/ephemeral-ref: presign farming (60/15min)
+//  - worker claim: queue claim-drain (600/15min — workers legitimately
+//    poll, so this is a flood cap, not a throttle)
+//  - admin/root: token guessing beyond the login limiter (120/15min)
+const handoffLimiter = makeLimiter({
+  windowMs: 15 * 60 * 1000,
+  limit: 60,
+  message: 'Too many handoff status checks; try again in 15 minutes',
+});
+
+const licenseLimiter = makeLimiter({
+  windowMs: 15 * 60 * 1000,
+  limit: 30,
+  message: 'Too many licence token requests; try again in 15 minutes',
+});
+
+const apiKeyCreateLimiter = makeLimiter({
+  windowMs: 60 * 60 * 1000,
+  limit: 10,
+  message: 'Too many API keys created from this address; try again later',
+});
+
+const presignLimiter = makeLimiter({
+  windowMs: 15 * 60 * 1000,
+  limit: 60,
+  message: 'Too many upload presign requests; try again in 15 minutes',
+});
+
+const workerClaimLimiter = makeLimiter({
+  windowMs: 15 * 60 * 1000,
+  limit: 600,
+  message: 'Too many lease claims; try again in 15 minutes',
+});
+
+const adminLimiter = makeLimiter({
+  windowMs: 15 * 60 * 1000,
+  limit: 120,
+  message: 'Too many admin requests; try again in 15 minutes',
+});
+
+// 10 playground TTS requests / hour per IP — the playground is
+// unauthenticated by design, so this (plus the 600-char cap) is the only
+// thing standing between it and free unlimited synthesis.
+const playgroundLimiter = makeLimiter({
+  windowMs: 60 * 60 * 1000,
+  limit: 10,
+  message: 'Playground demo limit reached; sign in for full TTS',
+});
+
 module.exports = {
   loginLimiter,
   registerLimiter,
   deviceCodeLimiter,
   deviceApproveLimiter,
   devicePollLimiter,
+  handoffLimiter,
+  licenseLimiter,
+  apiKeyCreateLimiter,
+  presignLimiter,
+  workerClaimLimiter,
+  adminLimiter,
+  playgroundLimiter,
 };

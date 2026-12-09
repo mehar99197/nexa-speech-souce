@@ -7,10 +7,11 @@
 -- be unique per (user, key) only.
 --
 -- For fresh installs, 001 already carries the composite key — this file is
--- only for databases provisioned from 001 before this fix. There is no
--- automatic migration runner yet (see `services/control-api/package.json`:
--- the referenced `src/scripts/migrate.js` does not exist); apply manually:
---   mysql -u <user> -p <db> < 002_user_scoped_idempotency.sql
+-- only for databases provisioned from 001 before this fix. It is applied by
+-- the ordered migration runner (`src/config/migrations.js`, invoked by
+-- `src/scripts/migrate.js`); the runner tolerates the "can't drop" error
+-- when the old global index is already gone:
+--   DB_DRIVER=mysql node src/scripts/migrate.js
 --
 -- NOTE: if two users already share one idempotency_key value, the second
 -- statement fails. Resolve duplicates first (re-key the later row), then

@@ -64,6 +64,74 @@ def redact_pii_transcript_and_audio(
     }
 
 
+class SttUnavailableError(RuntimeError):
+    """Raised when no real STT runtime is available on this worker.
+
+    Honest degradation: the Scribe job fails with STT_MODEL_UNAVAILABLE
+    (and its quota hold refunds exactly once) instead of fabricating a
+    transcript. Install `faster-whisper` + a model to enable real STT.
+    """
+
+
+def transcribe_audio_stt(
+    wav_bytes: bytes,
+    language: str = "en",
+    model_size: str = "tiny",
+) -> Dict[str, Any]:
+    """Transcribes audio with Faster-Whisper when installed.
+
+    Returns {transcript, language_code, words: [{word, start_ms, end_ms}],
+    model}. Raises SttUnavailableError when faster-whisper (or the model)
+    is absent — the caller must fail the job honestly, never invent text.
+    """
+    try:
+        from faster_whisper import WhisperModel
+    except ImportError as exc:
+        raise SttUnavailableError(
+            "faster-whisper is not installed on this worker; "
+            "install faster-whisper and a Whisper model to enable Scribe STT"
+        ) from exc
+
+    import io
+    import tempfile
+    import os
+
+    pcm, sr = wav_bytes_to_pcm(wav_bytes)
+    try:
+        model = WhisperModel(model_size, device="auto", compute_type="int8")
+    except Exception as exc:
+        raise SttUnavailableError(f"Whisper model '{model_size}' could not load: {exc}") from exc
+
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+        tmp.write(pcm_to_wav_bytes(pcm, sr))
+        tmp_path = tmp.name
+    try:
+        segments, info = model.transcribe(tmp_path, language=language or None)
+        words: List[Dict[str, Any]] = []
+        parts: List[str] = []
+        for segment in segments:
+            parts.append(segment.text.strip())
+            for word in getattr(segment, "words", None) or []:
+                words.append(
+                    {
+                        "word": word.word,
+                        "start_ms": int(word.start * 1000),
+                        "end_ms": int(word.end * 1000),
+                    }
+                )
+        return {
+            "transcript": " ".join(p for p in parts if p),
+            "language_code": info.language or language,
+            "words": words,
+            "model": f"faster-whisper/{model_size}",
+        }
+    finally:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+
+
 def restretch_sentence_audio(wav_bytes: bytes, target_duration_ms: int) -> bytes:
     """
     Video Translate v4 `restretch_sentence` lip-timing warp: resamples translated

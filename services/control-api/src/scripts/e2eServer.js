@@ -11,6 +11,17 @@ process.env.UV_THREADPOOL_SIZE = '2';
 process.env.DB_DRIVER = 'sqlite';
 process.env.SQLITE_PATH = ':memory:';
 process.env.RATE_LIMIT_DISABLED = '1';
+// SECURITY (round 2, N-01): the seeded dev-admin passwords no longer have
+// in-repo defaults — schema.js requires DEV_*_PASSWORD from the environment.
+// The E2E server is a LOCAL TEST HARNESS ONLY: these are test-fixture
+// passwords (same values as services/control-api/test/*.test.js), never
+// deployment credentials. SEED_DEV_ADMINS=1 + NODE_ENV=test make the
+// schema seed the root/admin accounts the Playwright spec logs in with
+// (previously the spec's admin login could never succeed — P0-12).
+process.env.NODE_ENV = 'test';
+process.env.SEED_DEV_ADMINS = '1';
+process.env.DEV_ROOT_PASSWORD = 'NexaRoot!2026';
+process.env.DEV_ADMIN_PASSWORD = 'NexaAdmin!2026';
 
 const path = require('node:path');
 const express = require('express');

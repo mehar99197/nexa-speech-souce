@@ -29,9 +29,17 @@ function isPrivateHost(url) {
   return false;
 }
 
+// SECURITY (round 2, N-01): hardened mode is decided ONLY by explicit
+// operator intent — `NODE_ENV=production` or `HARDENED=1`. It used to be
+// derived from `FRONTEND_URL` being a non-private host, so any deployment
+// that forgot to set `FRONTEND_URL` (the Hostinger default path, any
+// docker/VPS quick-start, any staging box) silently booted NON-hardened on
+// public, in-repo dev secrets: forgeable admin/root JWTs, mintable Ed25519
+// licences, a shared worker secret, and `ADMIN_ALLOWED_IPS=['*']`.
+// `FRONTEND_URL` is now informational only and must never gate security.
 const isProd = NODE_ENV === 'production';
+const isHardened = isProd || process.env.HARDENED === '1';
 const isLocalDeployment = isPrivateHost(FRONTEND_URL);
-const isHardened = isProd || !isLocalDeployment;
 
 module.exports = {
   NODE_ENV,

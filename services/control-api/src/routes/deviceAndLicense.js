@@ -5,7 +5,8 @@ const DeviceAuth = require('../models/DeviceAuth');
 const { signLicenseToken } = require('../utils/jwt');
 const { ok, fail, asyncHandler } = require('../utils/respond');
 const { requireAuth } = require('../middleware/auth');
-const { deviceCodeLimiter, deviceApproveLimiter, devicePollLimiter } = require('../middleware/rateLimits');
+const { rejectApiKeys } = require('../middleware/apiKeyScopes');
+const { deviceCodeLimiter, deviceApproveLimiter, devicePollLimiter, handoffLimiter, licenseLimiter } = require('../middleware/rateLimits');
 const config = require('../config/env');
 const db = require('../config/db');
 
@@ -39,6 +40,7 @@ router.post(
   '/device/approve',
   deviceApproveLimiter,
   requireAuth,
+  rejectApiKeys,
   asyncHandler(async (req, res) => {
     const approved = await DeviceAuth.approveByUserCode(req.body?.userCode, req.user.id);
     if (!approved) {
@@ -73,6 +75,9 @@ router.post(
       userId: result.user.id,
       deviceFingerprint,
       plan: result.user.plan || 'pro',
+      // SECURITY (round 2, N-11): embed token_version so a later session
+      // revoke kills this licence server-side.
+      tokenVersion: result.user.token_version,
     });
 
     return ok(res, {
@@ -92,6 +97,7 @@ router.post(
 // to the holder of the matching `deviceCode`.
 router.get(
   '/device/handoff',
+  handoffLimiter,
   asyncHandler(async (req, res) => {
     const row = await DeviceAuth.findCodeByUserCode(req.query?.user_code);
     if (!row) return fail(res, 'INVALID_CODE', 'Pairing code not found', 404);
@@ -110,6 +116,7 @@ router.get(
 router.get(
   '/device/list',
   requireAuth,
+  rejectApiKeys,
   asyncHandler(async (req, res) => {
     const devices = await DeviceAuth.listForUser(req.user.id);
     return ok(res, { devices });
@@ -119,6 +126,7 @@ router.get(
 router.delete(
   '/device/:id',
   requireAuth,
+  rejectApiKeys,
   asyncHandler(async (req, res) => {
     const revoked = await DeviceAuth.revokeById(req.user.id, req.params.id);
     return ok(res, { revoked });
@@ -126,19 +134,55 @@ router.delete(
 );
 
 // Mint a fresh 15-minute Ed25519 offline entitlement token (`POST /api/license/token`,
-// CONTRACT.md §3). Accepts any authenticated caller (customer JWT, paired
-// `ndt_*` device token, or developer API key via requireAuth); the token is
-// bound to the caller's account + device fingerprint and verified offline in
-// Tauri Rust via `ed25519-dalek` (`alg == "EdDSA"`, `iss == "nexaspeech-control"`).
+// CONTRACT.md §3). Device-bound (overnight backend, Phase 2): API-key callers
+// are rejected outright, and the fingerprint must belong to a device the
+// user actually paired — a caller-supplied arbitrary string (previously
+// defaulting to 'desktop_studio') no longer mints a licence for any device.
+// The token is verified offline in Tauri Rust via `ed25519-dalek`
+// (`alg == "EdDSA"`, `iss == "nexaspeech-control"`).
+async function resolveLicenseFingerprint(req) {
+  // Paired device token: the fingerprint is the one stored on the token row.
+  if (req.authKind === 'device_token' && req.deviceFingerprint) {
+    return req.deviceFingerprint;
+  }
+  // License JWT renewal: keep the device the licence was minted for.
+  if (req.authKind === 'ed25519_license' && req.license?.device) {
+    return req.license.device;
+  }
+  // Web access JWT: the fingerprint must match one of the user's live
+  // paired devices (prevents minting licences for arbitrary devices).
+  if (req.authKind === 'access_jwt') {
+    const fp = String(req.body?.deviceFingerprint || req.body?.device_fingerprint || '').trim();
+    if (!fp) return null;
+    const paired = await db.queryOne(
+      `SELECT id FROM device_tokens
+        WHERE user_id = ? AND device_fingerprint = ? AND revoked_at IS NULL
+          AND (expires_at IS NULL OR expires_at > ?)`,
+      [req.user.id, fp, new Date().toISOString()]
+    );
+    return paired ? fp : null;
+  }
+  return null;
+}
+
 router.post(
   '/license/token',
+  licenseLimiter,
   requireAuth,
+  rejectApiKeys,
   asyncHandler(async (req, res) => {
-    const deviceFingerprint = String(req.body?.deviceFingerprint || req.body?.device_fingerprint || 'desktop_studio');
+    if (req.authKind === 'api_key') {
+      return fail(res, 'FORBIDDEN', 'Developer API keys cannot mint license tokens', 403);
+    }
+    const deviceFingerprint = await resolveLicenseFingerprint(req);
+    if (!deviceFingerprint) {
+      return fail(res, 'DEVICE_NOT_PAIRED', 'License minting requires a paired device fingerprint', 403);
+    }
     const licenseJwt = signLicenseToken({
       userId: req.user.id,
       deviceFingerprint,
       plan: req.user.plan || 'pro',
+      tokenVersion: req.user.token_version,
     });
     return ok(res, {
       licenseJwt,
@@ -152,13 +196,22 @@ router.post(
 // Mint / renew 15-minute Ed25519 offline entitlement token
 router.post(
   '/license/heartbeat',
+  licenseLimiter,
   requireAuth,
+  rejectApiKeys,
   asyncHandler(async (req, res) => {
-    const deviceFingerprint = String(req.body?.deviceFingerprint || 'desktop_studio');
+    if (req.authKind === 'api_key') {
+      return fail(res, 'FORBIDDEN', 'Developer API keys cannot mint license tokens', 403);
+    }
+    const deviceFingerprint = await resolveLicenseFingerprint(req);
+    if (!deviceFingerprint) {
+      return fail(res, 'DEVICE_NOT_PAIRED', 'License renewal requires a paired device fingerprint', 403);
+    }
     const licenseJwt = signLicenseToken({
       userId: req.user.id,
       deviceFingerprint,
       plan: req.user.plan || 'pro',
+      tokenVersion: req.user.token_version,
     });
     return ok(res, {
       licenseJwt,

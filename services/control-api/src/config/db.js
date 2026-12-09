@@ -130,6 +130,22 @@ async function execute(sql, params = []) {
   return runSqliteStatement(db, sql, params).result;
 }
 
+/**
+ * Executes DDL (CREATE/ALTER) via the TEXT protocol on MariaDB.
+ * `mysql2 pool.execute` uses server-side prepared statements, which
+ * MariaDB rejects for most DDL ("not supported in the prepared statement
+ * protocol yet", error 1295) — so migrations must go through `pool.query`.
+ */
+async function executeDDL(sql) {
+  if (getDriver() === 'mysql') {
+    const p = await getMysqlPool();
+    const [result] = await p.query(sql);
+    return result;
+  }
+  const db = getSqlite();
+  return db.exec(sql);
+}
+
 async function withTransaction(work) {
   if (getDriver() === 'mysql') {
     const p = await getMysqlPool();
@@ -227,6 +243,7 @@ module.exports = {
   queryOne,
   insert,
   execute,
+  executeDDL,
   withTransaction,
   closeDB,
   resetSqliteForTests,

@@ -5,19 +5,31 @@ const express = require('express');
 const { STAGE3_PLAN_CATALOG, TtsSynthesisRequestSchema } = require('@nexaspeech/shared-contract');
 const aiRouter = require('../services/aiRouter');
 const RenderJobQueue = require('../models/RenderJobQueue');
+const metering = require('../services/metering');
 const config = require('../config/env');
 const db = require('../config/db');
 const { requireAuth } = require('../middleware/auth');
+const { requireApiKeyScope } = require('../middleware/apiKeyScopes');
 const { ok, fail, asyncHandler } = require('../utils/respond');
 
 // ============================================================================
 // PUBLIC DEVELOPER API (`/v1/*` authenticated by `nxs_live_*` / `nxs_test_*`)
+// API-key scopes are enforced per route (requireScope); customer JWTs pass
+// through as full-account auth but are NOT the intended caller here.
 // ============================================================================
+// SECURITY (round 2, N-09): this router (and /api/mcp below) is the ONLY
+// place API keys are accepted — it opts in via `req.allowApiKeyAuth` and
+// each route declares its scope. Every other router rejects API keys.
 const developerRouter = express.Router();
+developerRouter.use((req, _res, next) => {
+  req.allowApiKeyAuth = true;
+  return next();
+});
 developerRouter.use(requireAuth);
 
 developerRouter.get(
   '/models',
+  requireApiKeyScope('models:read'),
   asyncHandler(async (req, res) => {
     const models = await aiRouter.listAvailableModels(req.query?.modality || null);
     return ok(res, { object: 'list', data: models });
@@ -26,16 +38,25 @@ developerRouter.get(
 
 developerRouter.post(
   '/tts',
+  requireApiKeyScope('tts:synthesize'),
   asyncHandler(async (req, res) => {
     const parsed = TtsSynthesisRequestSchema.safeParse(req.body);
     if (!parsed.success) return fail(res, 'VALIDATION_ERROR', parsed.error.issues[0].message, 400);
-    const result = await aiRouter.synthesizeTts(parsed.data);
+    // Metered through the ledger like Studio TTS (hold → settle/refund).
+    const result = await metering.chargeForWork({
+      userId: req.user.id,
+      modality: 'tts',
+      units: metering.ttsUnitsForText(parsed.data.text),
+      note: `Developer /v1/tts (${parsed.data.text.length} chars)`,
+      work: () => aiRouter.synthesizeTts(parsed.data),
+    });
     return ok(res, result);
   })
 );
 
 developerRouter.get(
   '/jobs/:id',
+  requireApiKeyScope('jobs:read'),
   asyncHandler(async (req, res) => {
     const job = await RenderJobQueue.getJobWithScenes(req.params.id);
     if (!job || Number(job.job.user_id) !== Number(req.user.id)) {
@@ -49,6 +70,10 @@ developerRouter.get(
 // MCP SERVER (`/api/mcp` JSON-RPC 2.0 Tool Surface for External Coding/AI Agents)
 // ============================================================================
 const mcpRouter = express.Router();
+mcpRouter.use((req, _res, next) => {
+  req.allowApiKeyAuth = true;
+  return next();
+});
 mcpRouter.use(requireAuth);
 
 mcpRouter.post(
@@ -87,6 +112,23 @@ mcpRouter.post(
     if (method === 'tools/call') {
       const toolName = params.name;
       const args = params.arguments || {};
+      // SECURITY (round 2, N-09): MCP tools are scope-gated for API keys,
+      // same as the REST developer surface. JWT callers are unaffected.
+      if (req.authKind === 'api_key') {
+        const { apiKeyHasScope } = require('../middleware/apiKeyScopes');
+        const need = toolName === 'nexaspeech.list_models'
+          ? 'models:read'
+          : toolName === 'nexaspeech.synthesize_tts'
+            ? 'tts:synthesize'
+            : null;
+        if (need && !apiKeyHasScope(req.apiKeyScopes, need)) {
+          return res.status(403).json({
+            jsonrpc,
+            id,
+            error: { code: -32003, message: `API key lacks required scope: ${need}` },
+          });
+        }
+      }
       if (toolName === 'nexaspeech.list_models') {
         const models = await aiRouter.listAvailableModels(args.modality || null);
         return res.json({ jsonrpc, id, result: { content: [{ type: 'text', text: JSON.stringify(models) }] } });
@@ -108,7 +150,25 @@ mcpRouter.post(
             error: { code: -32602, message: `Invalid params: ${parsed.error.issues[0]?.message || 'validation failed'}` },
           });
         }
-        const synth = await aiRouter.synthesizeTts(parsed.data);
+        // MCP synthesis is metered through the ledger like /v1/tts.
+        // Scope: MCP callers need `tts:synthesize` (or `*`).
+        if (req.authKind === 'api_key') {
+          const held = Array.isArray(req.apiKeyScopes) ? req.apiKeyScopes : ['*'];
+          if (!held.includes('*') && !held.includes('tts:synthesize')) {
+            return res.status(403).json({
+              jsonrpc,
+              id,
+              error: { code: -32003, message: 'API key lacks required scope tts:synthesize' },
+            });
+          }
+        }
+        const synth = await metering.chargeForWork({
+          userId: req.user.id,
+          modality: 'tts',
+          units: metering.ttsUnitsForText(parsed.data.text),
+          note: `MCP synthesize_tts (${parsed.data.text.length} chars)`,
+          work: () => aiRouter.synthesizeTts(parsed.data),
+        });
         return res.json({
           jsonrpc,
           id,

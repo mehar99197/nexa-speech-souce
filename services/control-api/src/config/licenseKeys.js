@@ -34,10 +34,28 @@ function loadPrivateKey() {
     return key;
   }
   if (deployment.isHardened) {
-    throw new Error('[config] LICENSE_JWT_PRIVATE_KEY is required in hardened/public deployments');
+    throw new Error('[config] LICENSE_JWT_PRIVATE_KEY is required in hardened deployments');
   }
-  // Deterministic local/test seed matching DEV_PUBLIC_KEY_HEX in desktop-tauri/src-tauri/src/license_guard.rs
-  return privateKeyFromSeed(Buffer.alloc(32, 0x4e /* 'N' */));
+  if (process.env.NODE_ENV === 'test') {
+    // TEST ONLY: deterministic seed matching DEV_PUBLIC_KEY_HEX in
+    // desktop-tauri/src-tauri/src/license_guard.rs, so the control-api test
+    // suite can cross-verify a minted licence JWT with the compiled Rust
+    // binary. This key is public knowledge and must NEVER be used outside
+    // `NODE_ENV=test` — every other non-hardened boot gets an ephemeral key.
+    return privateKeyFromSeed(Buffer.alloc(32, 0x4e /* 'N' */));
+  }
+  // SECURITY (round 2, N-01): no deterministic dev seed in any real boot.
+  // A fresh ephemeral Ed25519 key is generated per process and licences
+  // minted in this boot verify only against this process's public key.
+  // Licences minted by a dev boot are therefore worthless anywhere else,
+  // and the public seed can no longer mint licences for a staging box.
+  // eslint-disable-next-line no-console
+  console.warn(
+    '[config] WARNING: LICENSE_JWT_PRIVATE_KEY is unset — generated an EPHEMERAL Ed25519 licence key ' +
+      'for this process only. Desktop licences minted now will NOT verify against the shipped ' +
+      'packaging/license-public-key.txt. Set LICENSE_JWT_PRIVATE_KEY for any real deployment.'
+  );
+  return crypto.generateKeyPairSync('ed25519').privateKey;
 }
 
 const privateKey = loadPrivateKey();

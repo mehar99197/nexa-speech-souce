@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { FlowNodeKindSchema } from '@nexaspeech/shared-contract';
 import { studioApi } from '../../lib/api';
+import { JobTracker } from '../../components/JobTracker';
 
 export type FlowNodeKind = (typeof FlowNodeKindSchema.options)[number];
 
@@ -25,15 +26,15 @@ const KIND_LABELS: Record<FlowNodeKind, string> = {
 };
 
 /**
- * Priority 2 — NodeFlowsCanvas: visual multimodal DAG builder chaining
+ * Priority 2 — NodeFlowsCanvas: multimodal pipeline builder chaining
  * Prompt -> Image/Look -> TTS/Voice Clone -> Lip-Sync Avatar -> Music/SFX ->
  * FFmpeg 4K Upscale, with a batch CSV/JSON runner.
  *
  * Wired to POST /api/v1/flows/execute
  * `{ name, nodes: [{id, kind, config}], edges: [{source, target}], batch_rows }`
  * which enqueues a render job and returns `{ job_id, nodes_count, batch_runs }`.
- * (Canvas is list-based, not ReactFlow — no extra dependency; positions are
- * implicit in node order.)
+ * (The builder is list-based, not a drag-and-drop canvas — nodes run in list
+ * order; positions are implicit in node order.)
  */
 
 export function NodeFlowsCanvas() {
@@ -54,6 +55,7 @@ export function NodeFlowsCanvas() {
   const [newNodeKind, setNewNodeKind] = useState<FlowNodeKind>('prompt_input');
   const [batchCsv, setBatchCsv] = useState('title,voice_id\nLaunch Cut A,voice_aria_v4\nLaunch Cut B,voice_marcus_v2');
   const [jobInfo, setJobInfo] = useState('');
+  const [jobOk, setJobOk] = useState(true);
   const [busy, setBusy] = useState(false);
 
   const addNode = () => {
@@ -81,6 +83,7 @@ export function NodeFlowsCanvas() {
 
   const executeFlow = async () => {
     setBusy(true);
+    setJobOk(true);
     setJobInfo('');
     const res = await studioApi<{ job_id: string; nodes_count: number; batch_runs: number }>('/api/v1/flows/execute', {
       method: 'POST',
@@ -88,18 +91,20 @@ export function NodeFlowsCanvas() {
     });
     setBusy(false);
     if (res.ok && res.data) {
+      setJobOk(true);
       setJobInfo(`Flow enqueued: job ${res.data.job_id} · ${res.data.nodes_count} nodes · ${res.data.batch_runs} batch run(s).`);
     } else {
+      setJobOk(false);
       setJobInfo(res.error?.message || 'Flow execution failed');
     }
   };
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 text-xs">
-      <div className="lg:col-span-7 rounded-xl border border-slate-700/60 bg-slate-900/70 p-4 space-y-3">
+      <div className="lg:col-span-7 rounded-xl border border-[var(--nx-border-strong)] bg-[var(--nx-panel)] p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h3 className="text-sm font-bold text-white">Visual Node Flows — Multimodal DAG</h3>
-          <span className="rounded-full border border-sky-700 bg-sky-950 px-2.5 py-0.5 text-[11px] text-sky-300">
+          <h3 className="text-sm font-bold text-[var(--nx-text)]">Flows — Multimodal Pipeline (list view)</h3>
+          <span className="rounded-full border border-[var(--nx-accent-border)] bg-[var(--nx-accent-soft)] px-2.5 py-0.5 text-[11px] text-[var(--nx-accent-text)]">
             {nodes.length} nodes · {edges.length} edges
           </span>
         </div>
@@ -107,33 +112,38 @@ export function NodeFlowsCanvas() {
           aria-label="Flow name"
           value={flowName}
           onChange={(e) => setFlowName(e.target.value)}
-          className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
+          className="w-full rounded-lg border border-[var(--nx-border-strong)] bg-[var(--nx-bg-deep)] px-3 py-2 text-[var(--nx-text)]"
         />
         <ol className="space-y-2">
+          {nodes.length === 0 && (
+            <li className="rounded border border-dashed border-[var(--nx-border-strong)] bg-[var(--nx-panel-2)] p-3 text-center text-[var(--nx-muted)]">
+              No steps yet — add a node below to start building this pipeline.
+            </li>
+          )}
           {nodes.map((node, idx) => (
             <li
               key={node.id}
               data-testid={`flow-node-${node.id}`}
-              className="flex items-center gap-2 rounded-lg border border-slate-800 bg-slate-950 p-2.5"
+              className="flex items-center gap-2 rounded-lg border border-[var(--nx-border)] bg-[var(--nx-bg-deep)] p-2.5"
             >
-              <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-sky-600 text-[11px] font-bold text-white">
+              <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-[var(--nx-accent)] text-[11px] font-bold text-white">
                 {idx + 1}
               </span>
               <div className="min-w-0 flex-1">
-                <p className="font-bold text-white">{KIND_LABELS[node.kind]}</p>
-                <p className="truncate font-mono text-slate-400">
+                <p className="font-bold text-[var(--nx-text)]">{KIND_LABELS[node.kind]}</p>
+                <p className="truncate font-mono text-[var(--nx-muted)]">
                   {node.id}
                   {node.config.prompt ? ` · “${String(node.config.prompt).slice(0, 60)}”` : ''}
                   {node.config.voice_id ? ` · voice ${String(node.config.voice_id)}` : ''}
                   {node.config.resolution ? ` · ${String(node.config.resolution)}` : ''}
                 </p>
               </div>
-              <span className="hidden text-slate-500 sm:block">{idx < nodes.length - 1 ? '↓' : '■'}</span>
+              <span className="hidden text-[var(--nx-muted)] sm:block">{idx < nodes.length - 1 ? '↓' : '■'}</span>
               <button
                 type="button"
                 aria-label={`Remove node ${node.id}`}
                 onClick={() => removeNode(node.id)}
-                className="rounded bg-slate-800 px-2 py-0.5 text-rose-300 cursor-pointer"
+                className="min-h-6 min-w-6 rounded bg-[var(--nx-panel-2)] px-2 py-0.5 text-[var(--nx-danger-text)] cursor-pointer"
               >
                 ✕
               </button>
@@ -145,7 +155,7 @@ export function NodeFlowsCanvas() {
             aria-label="New node kind"
             value={newNodeKind}
             onChange={(e) => setNewNodeKind(e.target.value as FlowNodeKind)}
-            className="rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-white"
+            className="rounded border border-[var(--nx-border-strong)] bg-[var(--nx-bg-deep)] px-2.5 py-1.5 text-[var(--nx-text)]"
           >
             {FlowNodeKindSchema.options.map((k) => (
               <option key={k} value={k}>
@@ -157,46 +167,50 @@ export function NodeFlowsCanvas() {
             type="button"
             data-testid="btn-add-flow-node"
             onClick={addNode}
-            className="rounded-lg bg-slate-800 px-3 py-1.5 font-semibold text-sky-300 border border-slate-600 cursor-pointer"
+            className="rounded-lg bg-[var(--nx-panel-2)] px-3 py-1.5 font-semibold text-[var(--nx-accent-text)] border border-[var(--nx-border-strong)] cursor-pointer"
           >
             + Append Node
           </button>
         </div>
-        <div className="rounded border border-slate-800 bg-slate-950 p-2.5 font-mono text-[11px] text-slate-400">
+        <div className="rounded border border-[var(--nx-border)] bg-[var(--nx-bg-deep)] p-2.5 font-mono text-[11px] text-[var(--nx-muted)]">
           Edges: {edges.map((e) => `${e.source} → ${e.target}`).join(' · ') || '—'}
         </div>
       </div>
 
       <div className="lg:col-span-5 space-y-4">
-        <div className="rounded-xl border border-slate-700/60 bg-slate-900/70 p-4 space-y-3">
-          <h4 className="text-sm font-bold text-white">Batch Runner (CSV rows → one run per row)</h4>
+        <div className="rounded-xl border border-[var(--nx-border-strong)] bg-[var(--nx-panel)] p-4 space-y-3">
+          <h4 className="text-sm font-bold text-[var(--nx-text)]">Batch Runner (CSV rows → one run per row)</h4>
+          <label className="nx-field-label" htmlFor="input-flow-batch-csv">
+            Batch CSV — first row is the header (title,voice_id,…)
+          </label>
           <textarea
+            id="input-flow-batch-csv"
             data-testid="input-flow-batch-csv"
+            aria-label="Batch CSV rows"
             rows={4}
             value={batchCsv}
             onChange={(e) => setBatchCsv(e.target.value)}
-            className="w-full rounded border border-slate-700 bg-slate-950 p-2 font-mono text-white"
+            className="w-full rounded border border-[var(--nx-border-strong)] bg-[var(--nx-bg-deep)] p-2 font-mono text-[var(--nx-text)]"
           />
           <button
             type="button"
             data-testid="btn-execute-flow"
             onClick={executeFlow}
             disabled={busy || nodes.length === 0}
-            className="rounded-lg bg-sky-600 hover:bg-sky-500 px-4 py-2 font-bold text-white cursor-pointer disabled:opacity-50"
+            className="rounded-lg bg-[var(--nx-accent)] hover:bg-[var(--nx-accent-hover)] px-4 py-2 font-bold text-white cursor-pointer disabled:opacity-50"
           >
             {busy ? 'Enqueuing…' : `Execute Flow (${parseBatchRows().length || 1} run${parseBatchRows().length > 1 ? 's' : ''})`}
           </button>
           {jobInfo && (
-            <p data-testid="flow-job-status" className="text-emerald-400">
+            <p data-testid="flow-job-status" role={jobOk ? 'status' : 'alert'} className={jobOk ? 'text-[var(--nx-success-text)]' : 'text-[var(--nx-danger-text)]'}>
               {jobInfo}
             </p>
           )}
         </div>
-        <div className="rounded-xl border border-slate-700/60 bg-slate-900/70 p-4 text-slate-400">
-          <strong className="text-slate-200">How it runs:</strong> the DAG is validated against the shared
+        <div className="rounded-xl border border-[var(--nx-border-strong)] bg-[var(--nx-panel)] p-4 text-[var(--nx-muted)]">
+          <strong className="text-[var(--nx-text)]">How it runs:</strong> the DAG is validated against the shared
           `MultimodalFlowDagSchema`, enqueued as a `render_jobs` lease, and each batch row renders the same node chain
-          with its own inputs. Partial failures settle completed scenes and refund the rest — resume from the Studio v4
-          job banner.
+          with its own inputs. Partial failures settle completed scenes and refund the rest — track the run above.
         </div>
       </div>
     </div>

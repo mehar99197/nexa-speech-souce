@@ -2,6 +2,7 @@
 
 const crypto = require('node:crypto');
 const jwt = require('jsonwebtoken');
+const { STAGE3_PLAN_CATALOG } = require('@nexaspeech/shared-contract');
 const config = require('../config/env');
 const licenseKeys = require('../config/licenseKeys');
 const ed25519Jwt = require('./ed25519Jwt');
@@ -37,15 +38,13 @@ function signRootToken(user) {
   });
 }
 
-function signLicenseToken({ userId, deviceFingerprint, plan = 'pro', features }) {
+function signLicenseToken({ userId, deviceFingerprint, plan = 'pro', features, tokenVersion = null }) {
+  // Overnight backend (Phase 2): licence features are derived from the
+  // user's actual plan tier (STAGE3_PLAN_CATALOG), not a hardcoded pro
+  // grant — a free-tier user previously received 4K / 500k credits.
+  const tier = STAGE3_PLAN_CATALOG[plan] ? plan : 'free';
   const defaultFeatures = {
-    maxResolution: '4k',
-    customDigitalTwins: true,
-    pvcCloning: true,
-    c2paSigning: true,
-    removeWatermark: true,
-    monthlyCredits: 500000,
-    seats: 3,
+    ...STAGE3_PLAN_CATALOG[tier].features,
     ...(features || {}),
   };
   return ed25519Jwt.sign(
@@ -58,6 +57,12 @@ function signLicenseToken({ userId, deviceFingerprint, plan = 'pro', features })
       device: String(deviceFingerprint || 'web_studio'),
       plan,
       features: defaultFeatures,
+      // SECURITY (round 2, N-11): the user's token_version at mint time.
+      // The API checks it on every licence-authenticated request, so
+      // logout / password change / admin revoke kills licence tokens too.
+      // (Tauri verifies offline and cannot check it — a revoked licence
+      // still works offline until its 15m expiry; documented residual.)
+      ...(tokenVersion === null ? {} : { tv: Number(tokenVersion) || 0 }),
     },
     licenseKeys.privateKey,
     LICENSE_TOKEN_TTL_SECONDS
